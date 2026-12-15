@@ -3,8 +3,9 @@
 ## Components
 
 - **Identity Registry:** trusted local configuration registers `retrieval_agent`,
-  `analysis_agent`, and `action_agent`, each with a role and active/inactive status. It
-  issues process-local authenticated identity objects and rejects unknown or inactive IDs.
+  `analysis_agent`, `action_agent`, and a separate `tool_executor` service identity, each
+  with a role and active/inactive status. It issues process-local authenticated identity
+  objects and rejects unknown or inactive IDs.
 - **Authentication:** graph construction obtains each identity from the registry using
   fixed application configuration. Request fields and shared workflow state never supply
   agent identity. The PEP checks that an identity is the exact active object issued by its
@@ -18,9 +19,10 @@
 
 ## Current permissions and flow
 
-Retrieval can read the demonstration document resource and submit workflow evidence.
-Analysis can read supplied evidence and produce analysis. Action can create proposals only.
-No role receives external-tool execution or unrestricted database permissions. The
+Retrieval can read the demonstration document resource, submit workflow evidence, and
+write request-scoped memory. Analysis can read supplied evidence and request memory and
+produce analysis. Action can create proposals only. `tool_executor` has no tool permissions
+by default. No agent receives external-tool execution or unrestricted database permissions. The
 retrieval agent's document-store adapter is PEP-gated; the orchestrator also gates evidence
 submission, analysis input/output, and proposal creation. Agent principals are held in
 trusted graph construction closures rather than request fields.
@@ -33,5 +35,5 @@ logic, and can be supplied to `PolicyDecisionPoint` at construction time.
 This is an in-process control-plane foundation for the current graph. Python code running
 in the same process is not sandboxed: arbitrary compromised code could inspect process
 objects or call unwrapped libraries directly. The project has no persistent identity or
-policy store, external tool executor, or database integration in this phase. These checks
-do not establish that the entire system is secure.
+policy store or database integration. The tool gateway has no real tools registered.
+These checks do not establish that the entire system is secure.

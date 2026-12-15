@@ -7,11 +7,12 @@ from typing import Dict, Mapping
 
 
 class AgentRole(str, Enum):
-    """Roles assigned to the three registered agents."""
+    """Roles assigned to agents and the separate trusted tool service."""
 
     RETRIEVAL = "retrieval"
     ANALYSIS = "analysis"
     ACTION = "action"
+    TOOL_EXECUTOR = "tool_executor"
 
 
 class AgentStatus(str, Enum):
@@ -52,6 +53,7 @@ DEFAULT_AGENT_REGISTRATIONS = (
     AgentRegistration("retrieval_agent", AgentRole.RETRIEVAL),
     AgentRegistration("analysis_agent", AgentRole.ANALYSIS),
     AgentRegistration("action_agent", AgentRole.ACTION),
+    AgentRegistration("tool_executor", AgentRole.TOOL_EXECUTOR),
 )
 
 

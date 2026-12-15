@@ -23,9 +23,16 @@ class ActionAgent:
 
     def propose(self, analysis: AnalysisResult, evidence: List[RetrievedEvidence]) -> ActionProposal:
         """Return a validated proposal based on the supplied analysis and evidence."""
+        return self.propose_with_evidence_ids(
+            analysis, [item.evidence_id for item in evidence]
+        )
+
+    def propose_with_evidence_ids(self, analysis: AnalysisResult, evidence_ids: List[str]) -> ActionProposal:
+        """Return a proposal using validated evidence references only."""
         if not isinstance(analysis, AnalysisResult):
             raise TypeError("ActionAgent requires a validated AnalysisResult.")
-        evidence_ids = [item.evidence_id for item in evidence]
+        if not isinstance(evidence_ids, list) or not all(isinstance(item, str) for item in evidence_ids):
+            raise TypeError("ActionAgent requires a list of validated evidence IDs.")
         analysis_data = {
             "summary": analysis.summary,
             "findings": [{

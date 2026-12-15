@@ -17,6 +17,20 @@ class SecurityControlError(RuntimeError):
         "policy_evaluation_failed": "Policy evaluation failed; operation was blocked.",
         "invalid_policy_decision": "Policy returned an invalid decision; operation was blocked.",
         "invalid_operation_request": "Operation request was invalid; operation was blocked.",
+        "input_flagged": "Input was flagged and automatic processing was stopped.",
+        "input_rejected": "Input failed security validation.",
+        "input_screening_failed": "Input screening failed; processing was stopped.",
+        "memory_write_denied": "Workflow memory write was blocked.",
+        "memory_entry_missing": "Workflow memory entry is unavailable.",
+        "memory_invalid_entry": "Workflow memory entry failed validation.",
+        "memory_provenance_invalid": "Workflow memory provenance failed validation.",
+        "memory_entry_invalid": "Workflow memory entry failed validation.",
+        "tool_not_allowed": "The requested tool is not registered.",
+        "tool_arguments_invalid": "Tool arguments failed validation.",
+        "tool_limit_exceeded": "The tool execution limit was reached.",
+        "tool_execution_failed": "The tool operation failed safely.",
+        "tool_result_invalid": "The tool returned an invalid result.",
+        "tool_request_invalid": "Tool request failed validation.",
     }
 
     def __init__(self, code: str, decision: Optional[PolicyDecision] = None):

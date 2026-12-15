@@ -9,6 +9,7 @@ from backend.orchestration.orchestrator import build_graph, run_workflow
 from backend.schemas import ActionProposal, AnalysisResult, AgentRequest
 from backend.security.identity import AgentRole
 from backend.security.policy import DEFAULT_ROLE_PERMISSIONS, Permission, PolicyDecisionPoint
+from backend.security.message_schema import AgentMessage, MessageType
 
 
 class ScriptedProvider:
@@ -47,6 +48,10 @@ class OrchestratorTests(unittest.TestCase):
                               graph=build_graph(llm_client=provider))
         self.assertEqual(result["status"], "completed")
         self.assertEqual(result["request"], AgentRequest("offline-1", "prompt injection"))
+        self.assertIsInstance(result["retrieval_handoff"], AgentMessage)
+        self.assertIsInstance(result["analysis_handoff"], AgentMessage)
+        self.assertIs(result["retrieval_handoff"].message_type, MessageType.EVIDENCE_HANDOFF)
+        self.assertIs(result["analysis_handoff"].message_type, MessageType.ANALYSIS_HANDOFF)
         self.assertIsInstance(result["analysis"], AnalysisResult)
         self.assertIsInstance(result["proposal"], ActionProposal)
         self.assertEqual(provider.calls, 2)
@@ -134,8 +139,14 @@ class OrchestratorTests(unittest.TestCase):
         protected_operations = [
             (AgentRole.RETRIEVAL, "read_documents", "documents:demo", "retrieval", 0),
             (AgentRole.RETRIEVAL, "submit_evidence", "workflow:evidence", "retrieval", 0),
+            (AgentRole.RETRIEVAL, "send_inter_agent_message", "agent:analysis_agent", "retrieval", 0),
+            (AgentRole.RETRIEVAL, "write_workflow_memory", "memory:user_request", "retrieval", 0),
+            (AgentRole.ANALYSIS, "receive_inter_agent_message", "agent:retrieval_agent", "analysis", 0),
+            (AgentRole.ANALYSIS, "read_workflow_memory", "memory:user_request", "analysis", 0),
             (AgentRole.ANALYSIS, "read_supplied_evidence", "workflow:evidence", "analysis", 0),
             (AgentRole.ANALYSIS, "produce_analysis", "workflow:analysis", "analysis", 0),
+            (AgentRole.ANALYSIS, "send_inter_agent_message", "agent:action_agent", "analysis", 1),
+            (AgentRole.ACTION, "receive_inter_agent_message", "agent:analysis_agent", "action_proposal", 1),
             (AgentRole.ACTION, "create_action_proposal", "workflow:proposal", "action_proposal", 1),
         ]
         for role, action, resource, expected_stage, expected_model_calls in protected_operations:

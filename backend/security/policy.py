@@ -38,14 +38,21 @@ DEFAULT_ROLE_PERMISSIONS: Mapping[AgentRole, FrozenSet[Permission]] = {
     AgentRole.RETRIEVAL: frozenset({
         Permission("read_documents", "documents:demo"),
         Permission("submit_evidence", "workflow:evidence"),
+        Permission("send_inter_agent_message", "agent:analysis_agent"),
+        Permission("write_workflow_memory", "memory:user_request"),
     }),
     AgentRole.ANALYSIS: frozenset({
         Permission("read_supplied_evidence", "workflow:evidence"),
         Permission("produce_analysis", "workflow:analysis"),
+        Permission("receive_inter_agent_message", "agent:retrieval_agent"),
+        Permission("send_inter_agent_message", "agent:action_agent"),
+        Permission("read_workflow_memory", "memory:user_request"),
     }),
     AgentRole.ACTION: frozenset({
         Permission("create_action_proposal", "workflow:proposal"),
+        Permission("receive_inter_agent_message", "agent:analysis_agent"),
     }),
+    AgentRole.TOOL_EXECUTOR: frozenset(),
 }
 
 

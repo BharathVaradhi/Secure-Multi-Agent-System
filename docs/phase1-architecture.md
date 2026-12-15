@@ -2,11 +2,13 @@
 
 ## Data flow
 
-`AgentRequest` -> `RetrievalAgent` -> `AnalysisAgent` -> `ActionAgent` -> result.
+`InputGateway` -> `AgentRequest` -> `RetrievalAgent` -> `AnalysisAgent` ->
+`ActionAgent` -> proposal result.
 LangGraph carries typed shared state, and each stage returns a validated contract.
 The current retrieval source is `DemoCorpusStore`, a labeled in-memory four-document
 demonstration. `DocumentStore.search(query)` is the seam for a future document store or
-vector database.
+vector database. Text returned by the store is screened before Retrieval Agent receives
+it. User context is kept only in request-scoped workflow memory.
 
 The Gemini SDK is contained in `GeminiProvider`. Agents depend only on `LLMClient`'s
 provider-independent `generate(prompt)` interface. Model settings are loaded from
@@ -22,8 +24,9 @@ downstream results.
 The Action Agent produces a proposal for human review only. It cannot authorize, deny,
 approve, execute a tool, or perform an external operation. Phase 2.1 adds a deterministic
 RBAC policy decision point and policy enforcement point around the current orchestrated
-operations. A future execution phase still requires a separately controlled enforcement
-layer for any actual external operations. No LLM output is an authorization decision.
+operations. A separate tool gateway can run allowlisted local callables after PEP/PDP
+approval, but no real tools are registered and the Action Agent cannot execute them. No
+LLM output is an authorization decision.
 
 ## Errors and logging
 

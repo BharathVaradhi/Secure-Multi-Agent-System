@@ -130,6 +130,9 @@ class AnalysisResult:
         """Validate analysis fields and require every evidence ID to be known."""
         if not isinstance(value, dict):
             raise ContractError("invalid_field_type", "analysis")
+        unexpected = set(value) - {"summary", "findings", "limitations"}
+        if unexpected:
+            raise ContractError("unsupported_value", "analysis.fields")
         raw_findings = _required(value, "findings")
         raw_limitations = _required(value, "limitations")
         if not isinstance(raw_findings, list):
@@ -204,14 +207,19 @@ class AgentState(TypedDict):
     proposal: Optional[ActionProposal]
     errors: List[AgentError]
     status: str
+    retrieval_handoff: Optional[Any]
+    analysis_handoff: Optional[Any]
+    workflow_memory: Optional[Any]
 
 
 def initial_state(request: AgentRequest) -> AgentState:
     """Create empty shared state for a validated request."""
     if not isinstance(request, AgentRequest):
         raise ContractError("invalid_field_type", "state.request")
+    from backend.security.workflow_memory import WorkflowMemory
     return AgentState(
-        request=request, evidence=[], analysis=None, proposal=None, errors=[], status="running"
+        request=request, evidence=[], analysis=None, proposal=None, errors=[], status="running",
+        retrieval_handoff=None, analysis_handoff=None, workflow_memory=WorkflowMemory(),
     )
 
 
@@ -227,6 +235,14 @@ def validate_state(state: Dict[str, Any]) -> None:
         raise ContractError("invalid_field_type", "state.analysis")
     if state.get("proposal") is not None and not isinstance(state["proposal"], ActionProposal):
         raise ContractError("invalid_field_type", "state.proposal")
+    from backend.security.message_schema import AgentMessage
+    for field_name in ("retrieval_handoff", "analysis_handoff"):
+        message = state.get(field_name)
+        if message is not None and not isinstance(message, AgentMessage):
+            raise ContractError("invalid_field_type", "state." + field_name)
+    from backend.security.workflow_memory import WorkflowMemory
+    if not isinstance(state.get("workflow_memory"), WorkflowMemory):
+        raise ContractError("invalid_field_type", "state.workflow_memory")
     if state.get("status") not in ("running", "completed", "failed"):
         raise ContractError("unsupported_value", "state.status")
     if not isinstance(state.get("errors"), list) or not all(

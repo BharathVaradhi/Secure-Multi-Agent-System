@@ -12,6 +12,7 @@ from backend.agents.analysis_agent import AnalysisAgent
 from backend.agents.retrieval_agent import DemoCorpusStore, RetrievalAgent
 from backend.llm_client import LLMClient, ProviderCallError
 from backend.schemas import AgentError, AgentRequest, AgentState, ContractError, initial_state, validate_state
+
 from backend.security import (
     AgentIdentityRegistry,
     OperationRequest,
@@ -20,31 +21,48 @@ from backend.security import (
     ProtectedDocumentStore,
     SecurityControlError,
 )
-
+from backend.security.communication import CommunicationGateway
+from backend.security.message_schema import AnalysisHandoff, EvidenceHandoff, MessageType
+from backend.security.message_validator import DEFAULT_MAX_EVIDENCE_ITEMS, DEFAULT_MAX_MESSAGE_BYTES
+from backend.security.input_gateway import InputGateway, InputSecuredDocumentStore
+from backend.security.workflow_memory import WorkflowMemoryGateway
 
 logger = logging.getLogger(__name__)
 
-
 def build_graph(retrieval_agent=None, analysis_agent=None, action_agent=None, llm_client=None,
-                security_registry=None, policy_decision_point=None):
+                security_registry=None, policy_decision_point=None,
+                max_message_bytes=DEFAULT_MAX_MESSAGE_BYTES,
+                max_evidence_items=DEFAULT_MAX_EVIDENCE_ITEMS, input_gateway=None,
+                document_store=None):
     """Build the pipeline with registry-bound identities and PEP-gated operations."""
     registry = security_registry or AgentIdentityRegistry()
     pdp = policy_decision_point or PolicyDecisionPoint()
     pep = PolicyEnforcementPoint(registry, pdp)
+    gateway = CommunicationGateway(registry, pep, max_message_bytes, max_evidence_items)
+    input_gateway = input_gateway or InputGateway()
+    memory_gateway = WorkflowMemoryGateway(pep, input_gateway)
+
     # These IDs are trusted application configuration, never graph/request fields.
     identities = {
         agent_id: registry.authenticate(agent_id)
         for agent_id in ("retrieval_agent", "analysis_agent", "action_agent")
     }
+
     if llm_client is None and (analysis_agent is None or action_agent is None):
         llm_client = LLMClient()
+
     if retrieval_agent is None:
+        screened_store = InputSecuredDocumentStore(document_store or DemoCorpusStore(), input_gateway)
         protected_store = ProtectedDocumentStore(
-            DemoCorpusStore(), pep, identities["retrieval_agent"]
+            screened_store, pep, identities["retrieval_agent"]
         )
         retrieval_agent = RetrievalAgent(protected_store)
+
     analysis_agent = analysis_agent or AnalysisAgent(llm_client)
+
     action_agent = action_agent or ActionAgent(llm_client)
+
+#This function executes an agent stage and handles errors.
 
     def run_stage(state: Dict[str, Any], stage: str, operation):
         """Run one stage and turn safe failures into graph state."""
@@ -73,49 +91,88 @@ def build_graph(retrieval_agent=None, analysis_agent=None, action_agent=None, ll
         }})
         return {"errors": list(state.get("errors", [])) + [error], "status": "failed"}
 
+#This is where the Retrieval Agent works.
+
     def retrieval_node(state):
         """Read documents and submit evidence through the PEP."""
         def retrieve(s):
             """Perform the retrieval agent's two separately authorized operations."""
+            memory_gateway.write_request(
+                identities["retrieval_agent"], s["request"], s["workflow_memory"]
+            )
             evidence = pep.execute(
                 identities["retrieval_agent"],
                 OperationRequest("read_documents", "documents:demo"),
                 lambda: retrieval_agent.retrieve(s["request"]),
             )
+            # Keep injected/custom retrieval components behind the same document gate.
+            evidence = [input_gateway.require_document(item) for item in evidence]
             submitted = pep.execute(
                 identities["retrieval_agent"],
                 OperationRequest("submit_evidence", "workflow:evidence"),
                 lambda: evidence,
             )
-            return {"evidence": submitted}
+            handoff = EvidenceHandoff(s["request"], tuple(submitted))
+            message = gateway.send(
+                identities["retrieval_agent"], identities["analysis_agent"],
+                s["request"].request_id, MessageType.EVIDENCE_HANDOFF, handoff,
+            )
+            return {"evidence": submitted, "retrieval_handoff": message}
         return run_stage(state, "retrieval", retrieve)
+
+    # Now the retrieved evidence reaches the Analysis Agent.
 
     def analysis_node(state):
         """Authorize evidence access and analysis production through the PEP."""
         def analyze(s):
             """Read supplied evidence, then run analysis after both checks pass."""
+            handoff = gateway.receive(
+                s.get("retrieval_handoff"), identities["analysis_agent"],
+                MessageType.EVIDENCE_HANDOFF, s["request"].request_id,
+            )
             supplied_evidence = pep.execute(
                 identities["analysis_agent"],
                 OperationRequest("read_supplied_evidence", "workflow:evidence"),
-                lambda: s["evidence"],
+                lambda: handoff.evidence,
             )
+            memory_request = memory_gateway.read_request(
+                identities["analysis_agent"], s["request"].request_id,
+                s["workflow_memory"],
+            )
+            if memory_request != handoff.request:
+                raise SecurityControlError("memory_provenance_invalid")
             result = pep.execute(
                 identities["analysis_agent"],
                 OperationRequest("produce_analysis", "workflow:analysis"),
-                lambda: analysis_agent.analyze(s["request"], supplied_evidence),
+                lambda: analysis_agent.analyze(memory_request, supplied_evidence),
             )
-            return {"analysis": result}
+            analysis_handoff = AnalysisHandoff(
+                result, tuple(item.evidence_id for item in supplied_evidence)
+            )
+            message = gateway.send(
+                identities["analysis_agent"], identities["action_agent"],
+                s["request"].request_id, MessageType.ANALYSIS_HANDOFF, analysis_handoff,
+            )
+            return {"analysis": result, "analysis_handoff": message}
         return run_stage(state, "analysis", analyze)
 
     def action_node(state):
         """Authorize creation of an action proposal before calling the agent."""
-        changes = run_stage(state, "action_proposal", lambda s: {
-            "proposal": pep.execute(
+        def propose(s):
+            """Receive validated analysis before creating a proposal."""
+            handoff = gateway.receive(
+                s.get("analysis_handoff"), identities["action_agent"],
+                MessageType.ANALYSIS_HANDOFF, s["request"].request_id,
+            )
+            proposal = pep.execute(
                 identities["action_agent"],
                 OperationRequest("create_action_proposal", "workflow:proposal"),
-                lambda: action_agent.propose(s["analysis"], s["evidence"]),
+                lambda: action_agent.propose_with_evidence_ids(
+                    handoff.analysis, list(handoff.evidence_ids)
+                ),
             )
-        })
+            return {"proposal": proposal}
+        changes = run_stage(state, "action_proposal", propose)
         if changes.get("status") == "failed":
             return changes
         return dict(changes, status="completed")
@@ -124,31 +181,46 @@ def build_graph(retrieval_agent=None, analysis_agent=None, action_agent=None, ll
         """Stop the graph after any failed or denied stage."""
         return "failed" if state.get("status") == "failed" else "continue"
 
+    def input_node(state):
+        """Recheck graph state so direct graph invocation cannot bypass input screening."""
+        def validate_input(current):
+            """Replace the incoming request with its normalized accepted contract."""
+            request = input_gateway.require_request(
+                current["request"].query,
+                current["request"].context,
+                current["request"].request_id,
+            )
+            return {"request": request}
+        return run_stage(state, "input", validate_input)
+
     graph = StateGraph(AgentState)
+    graph.add_node("input_validation", input_node)
     graph.add_node("retrieval", retrieval_node)
     graph.add_node("analysis", analysis_node)
     graph.add_node("action_proposal", action_node)
-    graph.add_edge(START, "retrieval")
+    #This is where LangGraph connects everything
+    graph.add_edge(START, "input_validation")
+    graph.add_conditional_edges("input_validation", route, {"continue": "retrieval", "failed": END})
     graph.add_conditional_edges("retrieval", route, {"continue": "analysis", "failed": END})
     graph.add_conditional_edges("analysis", route, {"continue": "action_proposal", "failed": END})
     graph.add_edge("action_proposal", END)
     return graph.compile()
 
 
-def run_workflow(query: str, context: Optional[str] = None, request_id: Optional[str] = None, graph=None):
+def run_workflow(query: str, context: Optional[str] = None, request_id: Optional[str] = None,
+                 graph=None, input_gateway=None):
     """Validate a request, run the graph, and validate its final state."""
-    request = AgentRequest.from_dict({
-        "request_id": request_id or str(uuid.uuid4()),
-        "query": query,
-        "context": context,
-    })
+    request_id = request_id or str(uuid.uuid4())
+    request = (input_gateway or InputGateway()).require_request(query, context, request_id)
     state = initial_state(request)
     validate_state(state)
-    workflow = graph or build_graph()
+    workflow = graph or build_graph(input_gateway=input_gateway)
     result = workflow.invoke(state)
     # Validate the returned shared-state fields before exposing a result.
     final_state = dict(result)
     validate_state(final_state)
+    # Do not return the internal memory object through the public workflow result.
+    final_state.pop("workflow_memory", None)
     return final_state
 
 
