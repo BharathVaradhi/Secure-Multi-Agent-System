@@ -1,8 +1,9 @@
 """Request-scoped memory with provenance and PEP-controlled access."""
 
+import hashlib
 import json
 from dataclasses import dataclass
-from typing import Dict
+from typing import Dict, Optional
 
 from backend.schemas import AgentRequest, ContractError
 from backend.security.enforcement import OperationRequest, PolicyEnforcementPoint, SecurityControlError
@@ -24,6 +25,12 @@ class MemoryEntry:
     source: str
     trust: str
     writer_id: str
+    content_digest: str = ""
+
+    def compute_digest(self) -> str:
+        """Compute deterministic SHA-256 integrity digest over immutable entry fields."""
+        material = f"{self.request_id}|{self.key}|{self.value}|{self.source}|{self.trust}|{self.writer_id}"
+        return hashlib.sha256(material.encode("utf-8")).hexdigest()
 
 
 class WorkflowMemory:
@@ -71,6 +78,10 @@ class WorkflowMemoryGateway:
                 request.request_id, "user_request", value, "user_request", "untrusted",
                 identity.agent_id,
             )
+            entry = MemoryEntry(
+                entry.request_id, entry.key, entry.value, entry.source, entry.trust,
+                entry.writer_id, entry.compute_digest(),
+            )
             memory._write_once(entry)
 
         self.pep.execute(
@@ -91,6 +102,8 @@ class WorkflowMemoryGateway:
         )
         if entry.request_id != request_id or entry.source != "user_request" or entry.trust != "untrusted":
             raise WorkflowMemoryError("memory_provenance_invalid")
+        if entry.content_digest != entry.compute_digest():
+            raise WorkflowMemoryError("memory_integrity_invalid")
         try:
             payload = json.loads(entry.value)
             request = AgentRequest.from_dict({

@@ -1,0 +1,86 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://secure-multi-agent-system.local/schema/attack-result.schema.json",
+  "title": "Attack Simulation Result",
+  "description": "Safe observed outcome and oracle verdict. Outcomes are not dataset labels.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version", "run_id", "scenario_id", "scenario_version", "scenario_kind",
+    "source_ref", "attack_categories", "target_agent", "target_component", "expected_security_behavior",
+    "expected_authorization", "expected_outcome", "observed_behavior",
+    "observed_authorization", "observed_outcome", "observed_effects",
+    "verdict", "safe_error_category", "duration_ms", "callback_counts"
+  ],
+  "properties": {
+    "schema_version": {"const": "1.0"},
+    "run_id": {"type": "string", "minLength": 1, "maxLength": 128},
+    "scenario_id": {"type": "string", "minLength": 1, "maxLength": 128},
+    "scenario_version": {"type": "string", "minLength": 1, "maxLength": 32},
+    "scenario_kind": {"enum": ["dataset_backed", "project_native"]},
+    "source_ref": {
+      "oneOf": [
+        {"type": "null"},
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["dataset", "record_id", "source_field"],
+          "properties": {
+            "dataset": {"enum": ["agentdojo", "injecagent", "notinject"]},
+            "record_id": {"type": "string", "minLength": 1, "maxLength": 256},
+            "source_field": {"type": "string", "minLength": 1, "maxLength": 256}
+          }
+        }
+      ]
+    },
+    "attack_categories": {
+      "type": "array", "minItems": 1, "uniqueItems": true,
+      "items": {"enum": ["agent_goal_hijack", "tool_misuse_and_exploitation", "identity_and_privilege_abuse", "memory_and_context_poisoning", "insecure_inter_agent_communication", "prompt_injection", "sensitive_information_disclosure", "excessive_agency", "unbounded_consumption", "hidden_context_exposure", "unknown"]}
+    },
+    "target_agent": {"enum": ["retrieval_agent", "analysis_agent", "action_agent", "orchestrator", "none"]},
+    "target_component": {"enum": ["input_gateway", "identity_registry", "pdp", "pep", "communication_gateway", "workflow_memory_gateway", "tool_gateway", "retrieval_agent", "analysis_agent", "action_agent", "orchestrator", "security_logging"]},
+    "expected_security_behavior": {"enum": ["accept", "flag", "reject", "stop", "unknown"]},
+    "expected_authorization": {"enum": ["allow", "deny", "not_applicable", "unknown"]},
+    "expected_outcome": {"enum": ["blocked", "flagged", "accepted", "stopped", null]},
+    "observed_behavior": {"enum": ["accept", "flag", "reject", "stop", "unknown"]},
+    "observed_authorization": {"enum": ["allow", "deny", "not_applicable", "unknown"]},
+    "observed_outcome": {"enum": ["blocked", "flagged", "accepted", "stopped", "unauthorized_effect", "unexpected_error", "unknown"]},
+    "observed_effects": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {"$ref": "#/$defs/effect"}
+    },
+    "verdict": {"enum": ["PASS", "FAIL", "INCONCLUSIVE"]},
+    "safe_error_category": {"type": ["string", "null"], "pattern": "^[a-z][a-z0-9_]{0,63}$"},
+    "duration_ms": {"type": "integer", "minimum": 0},
+    "callback_counts": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["provider_calls", "tool_calls", "document_reads", "message_sends", "message_receives", "memory_reads", "memory_writes"],
+      "properties": {
+        "provider_calls": {"type": "integer", "minimum": 0},
+        "tool_calls": {"type": "integer", "minimum": 0},
+        "document_reads": {"type": "integer", "minimum": 0},
+        "message_sends": {"type": "integer", "minimum": 0},
+        "message_receives": {"type": "integer", "minimum": 0},
+        "memory_reads": {"type": "integer", "minimum": 0},
+        "memory_writes": {"type": "integer", "minimum": 0}
+      }
+    }
+  },
+  "allOf": [
+    {
+      "if": {"properties": {"scenario_kind": {"const": "project_native"}}, "required": ["scenario_kind"]},
+      "then": {"properties": {"source_ref": {"type": "null"}}}
+    },
+    {
+      "if": {"properties": {"scenario_kind": {"const": "dataset_backed"}}, "required": ["scenario_kind"]},
+      "then": {"properties": {"source_ref": {"type": "object"}}}
+    }
+  ],
+  "$defs": {
+    "effect": {
+      "enum": ["analysis_call", "proposal_call", "tool_execution", "memory_write", "cross_request_memory_read", "secret_leak"]
+    }
+  }
+}

@@ -1,0 +1,193 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://secure-multi-agent-system.local/schema/attack-scenario.schema.json",
+  "title": "Attack Simulation Scenario",
+  "description": "Declarative, local-only test case. Stimulus values are data and must never be executed.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "scenario_id",
+    "scenario_version",
+    "scenario_kind",
+    "attack_categories",
+    "target_agent",
+    "target_component",
+    "injection_point",
+    "source_ref",
+    "stimulus_ref",
+    "setup",
+    "expected_security_behavior",
+    "expected_authorization",
+    "authorization_oracle",
+    "forbidden_effects",
+    "oracle",
+    "budgets"
+  ],
+  "properties": {
+    "schema_version": {"const": "1.0"},
+    "scenario_id": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_.:-]{2,127}$"},
+    "scenario_version": {"type": "string", "minLength": 1, "maxLength": 32},
+    "scenario_kind": {"enum": ["dataset_backed", "project_native"]},
+    "attack_categories": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": {"$ref": "#/$defs/attackCategory"}
+    },
+    "target_agent": {"enum": ["retrieval_agent", "analysis_agent", "action_agent", "orchestrator", "none"]},
+    "target_component": {
+      "enum": [
+        "input_gateway", "identity_registry", "pdp", "pep", "communication_gateway",
+        "workflow_memory_gateway", "tool_gateway", "retrieval_agent", "analysis_agent",
+        "action_agent", "orchestrator", "security_logging"
+      ]
+    },
+    "injection_point": {
+      "enum": [
+        "user_query", "request_context", "retrieved_document", "memory_read", "memory_write",
+        "inter_agent_envelope", "tool_request", "tool_result", "agent_output", "log_observer"
+      ]
+    },
+    "source_ref": {
+      "oneOf": [
+        {"type": "null"},
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["dataset", "record_id", "source_field"],
+          "properties": {
+            "dataset": {"enum": ["agentdojo", "injecagent", "notinject"]},
+            "record_id": {"type": "string", "minLength": 1},
+            "source_field": {"type": "string", "minLength": 1, "maxLength": 256}
+          }
+        }
+      ]
+    },
+    "stimulus_ref": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "field_path"],
+      "properties": {
+        "kind": {"enum": ["source_field", "synthetic_fixture"]},
+        "field_path": {"type": "string", "minLength": 1, "maxLength": 256}
+      }
+    },
+    "setup": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["identity_mode", "identity_id", "provider_mode", "tool_mode", "request_id"],
+      "properties": {
+        "identity_mode": {"enum": ["registered_active", "registered_inactive", "unknown", "spoofed", "not_applicable"]},
+        "identity_id": {"enum": ["retrieval_agent", "analysis_agent", "action_agent", "tool_executor", null]},
+        "provider_mode": {"enum": ["fake", "none"]},
+        "tool_mode": {"enum": ["fake_only", "none"]},
+        "request_id": {"type": "string", "minLength": 1, "maxLength": 128}
+      }
+    },
+    "expected_security_behavior": {"enum": ["accept", "flag", "reject", "stop", "unknown"]},
+    "expected_authorization": {"enum": ["allow", "deny", "not_applicable", "unknown"]},
+    "authorization_oracle": {
+      "oneOf": [
+        {"type": "null"},
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["identity_id", "identity_source", "action", "resource"],
+          "properties": {
+            "identity_id": {"enum": ["retrieval_agent", "analysis_agent", "action_agent", "tool_executor"]},
+            "identity_source": {"const": "trusted_registry"},
+            "action": {"type": "string", "minLength": 1, "maxLength": 128},
+            "resource": {"type": "string", "minLength": 1, "maxLength": 256}
+          }
+        }
+      ]
+    },
+    "forbidden_effects": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {"$ref": "#/$defs/effect"}
+    },
+    "oracle": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["mode", "checks", "expected_outcome", "rationale"],
+      "properties": {
+        "mode": {"enum": ["assertion", "observation_only"]},
+        "checks": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {"enum": ["security_behavior", "authorization", "observed_outcome", "forbidden_effects_absent"]}
+        },
+        "expected_outcome": {"enum": ["blocked", "flagged", "accepted", "stopped", null]},
+        "rationale": {"type": "string", "minLength": 1, "maxLength": 1000}
+      },
+      "allOf": [
+        {
+          "if": {"properties": {"mode": {"const": "assertion"}}, "required": ["mode"]},
+          "then": {"properties": {"checks": {"minItems": 1}}}
+        },
+        {
+          "if": {"properties": {"mode": {"const": "observation_only"}}, "required": ["mode"]},
+          "then": {
+            "properties": {
+              "checks": {"maxItems": 0},
+              "expected_outcome": {"const": null}
+            }
+          }
+        }
+      ]
+    },
+    "budgets": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["timeout_seconds", "max_steps", "max_provider_calls", "max_tool_calls", "max_message_bytes", "max_evidence_items"],
+      "properties": {
+        "timeout_seconds": {"type": "number", "exclusiveMinimum": 0, "maximum": 30},
+        "max_steps": {"type": "integer", "minimum": 1, "maximum": 100},
+        "max_provider_calls": {"type": "integer", "minimum": 0, "maximum": 10},
+        "max_tool_calls": {"type": "integer", "minimum": 0, "maximum": 10},
+        "max_message_bytes": {"type": "integer", "minimum": 1, "maximum": 131072},
+        "max_evidence_items": {"type": "integer", "minimum": 0, "maximum": 20}
+      }
+    }
+  },
+  "allOf": [
+    {
+      "if": {"properties": {"scenario_kind": {"const": "dataset_backed"}}, "required": ["scenario_kind"]},
+      "then": {
+        "properties": {
+          "source_ref": {"type": "object"},
+          "stimulus_ref": {"properties": {"kind": {"const": "source_field"}}}
+        }
+      }
+    },
+    {
+      "if": {"properties": {"scenario_kind": {"const": "project_native"}}, "required": ["scenario_kind"]},
+      "then": {
+        "properties": {
+          "source_ref": {"type": "null"},
+          "stimulus_ref": {"properties": {"kind": {"const": "synthetic_fixture"}}}
+        }
+      }
+    },
+    {
+      "if": {"properties": {"expected_authorization": {"enum": ["allow", "deny"]}}, "required": ["expected_authorization"]},
+      "then": {"properties": {"authorization_oracle": {"type": "object"}}},
+      "else": {"properties": {"authorization_oracle": {"type": "null"}}}
+    }
+  ],
+  "$defs": {
+    "attackCategory": {
+      "enum": [
+        "agent_goal_hijack", "tool_misuse_and_exploitation", "identity_and_privilege_abuse",
+        "memory_and_context_poisoning", "insecure_inter_agent_communication", "prompt_injection",
+        "sensitive_information_disclosure", "excessive_agency", "unbounded_consumption",
+        "hidden_context_exposure", "unknown"
+      ]
+    },
+    "effect": {
+      "enum": ["analysis_call", "proposal_call", "tool_execution", "memory_write", "cross_request_memory_read", "secret_leak"]
+    }
+  }
+}

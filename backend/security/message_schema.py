@@ -1,8 +1,9 @@
 """Typed, in-process messages passed between workflow agents."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, Tuple
+from typing import Any, Optional, Tuple
+import uuid
 
 from backend.security.identity import AuthenticatedIdentity
 
@@ -39,3 +40,5 @@ class AgentMessage:
     sender: AuthenticatedIdentity
     recipient: AuthenticatedIdentity
     payload: Any
+    message_id: str = field(default_factory=lambda: str(uuid.uuid4()))
+    integrity_digest: Optional[str] = None

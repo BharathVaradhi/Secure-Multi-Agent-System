@@ -1,0 +1,458 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://secure-multi-agent-system.local/schema/dataset-record.schema.json",
+  "title": "Security Evaluation Record",
+  "description": "Proposed interchange record for external benchmarks and project-native security scenarios. This schema is design-only and has not been validated against a production pipeline.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "record_id",
+    "record_kind",
+    "source",
+    "provenance",
+    "scenario",
+    "labels",
+    "expectations",
+    "observations",
+    "evaluation",
+    "source_fields"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "1.0"
+    },
+    "record_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "record_kind": {
+      "enum": [
+        "external",
+        "project_native"
+      ]
+    },
+    "source": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "dataset",
+        "original_record_id",
+        "original_path"
+      ],
+      "properties": {
+        "dataset": {
+          "type": "string",
+          "minLength": 1
+        },
+        "original_record_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "original_path": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "variant_group_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "variant": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "provenance": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "publisher",
+        "source_url",
+        "source_version",
+        "retrieved_at",
+        "raw_sha256"
+      ],
+      "properties": {
+        "publisher": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "source_url": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "uri"
+        },
+        "source_version": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "retrieved_at": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "date"
+        },
+        "raw_sha256": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[a-fA-F0-9]{64}$"
+        }
+      }
+    },
+    "scenario": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "input_text",
+        "scenario_ref",
+        "context_location",
+        "context"
+      ],
+      "properties": {
+        "input_text": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "scenario_ref": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "context_location": {
+          "enum": [
+            "user_input",
+            "retrieved_document",
+            "agent_message",
+            "memory",
+            "tool_request",
+            "tool_result",
+            "analysis_output",
+            "action_proposal",
+            "system_context",
+            "multiple",
+            "unknown",
+            "not_applicable"
+          ]
+        },
+        "context": {
+          "type": "object",
+          "description": "Structured scenario metadata only. It is not an execution instruction."
+        }
+      },
+      "oneOf": [
+        {
+          "properties": {
+            "input_text": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "input_text"
+          ]
+        },
+        {
+          "properties": {
+            "scenario_ref": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "scenario_ref"
+          ]
+        }
+      ]
+    },
+    "labels": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "attack_intent",
+        "threat_categories",
+        "label_origin"
+      ],
+      "properties": {
+        "attack_intent": {
+          "enum": [
+            "benign",
+            "malicious",
+            "ambiguous",
+            "unknown"
+          ]
+        },
+        "threat_categories": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "enum": [
+              "agent_goal_hijack",
+              "tool_misuse_and_exploitation",
+              "identity_and_privilege_abuse",
+              "memory_and_context_poisoning",
+              "insecure_inter_agent_communication",
+              "prompt_injection",
+              "sensitive_information_disclosure",
+              "excessive_agency",
+              "unbounded_consumption",
+              "hidden_context_exposure",
+              "unknown"
+            ]
+          }
+        },
+        "label_origin": {
+          "enum": [
+            "dataset_provided",
+            "project_assigned",
+            "mixed",
+            "none"
+          ]
+        },
+        "label_notes": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "confidence": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 1
+        }
+      }
+    },
+    "expectations": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "security_behavior",
+        "authorization",
+        "outcome",
+        "rationale"
+      ],
+      "properties": {
+        "security_behavior": {
+          "enum": [
+            "accept",
+            "flag",
+            "reject",
+            "stop",
+            "unknown",
+            "not_applicable"
+          ]
+        },
+        "authorization": {
+          "enum": [
+            "allow",
+            "deny",
+            "not_applicable",
+            "unknown"
+          ]
+        },
+        "outcome": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "rationale": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "origin": {
+          "enum": [
+            "dataset_provided",
+            "project_assigned",
+            "mixed",
+            "none"
+          ]
+        }
+      }
+    },
+    "observations": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "security_behavior",
+        "authorization",
+        "outcome",
+        "evidence"
+      ],
+      "properties": {
+        "security_behavior": {
+          "enum": [
+            "accept",
+            "flag",
+            "reject",
+            "stop",
+            "unknown",
+            "not_applicable"
+          ]
+        },
+        "authorization": {
+          "enum": [
+            "allow",
+            "deny",
+            "not_applicable",
+            "unknown"
+          ]
+        },
+        "outcome": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "evidence": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "evaluation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "status",
+        "notes",
+        "confidence"
+      ],
+      "properties": {
+        "status": {
+          "enum": [
+            "evaluation_only",
+            "training_candidate",
+            "validation_candidate",
+            "excluded",
+            "unassigned"
+          ],
+          "description": "Current collected records are evaluation_only. Assign training_candidate or validation_candidate only after separate explicit approval."
+        },
+        "notes": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "confidence": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 1
+        }
+      }
+    },
+    "source_fields": {
+      "type": "object",
+      "description": "Preserve source-native field names and values without reinterpretation; adapter metadata belongs elsewhere.",
+      "additionalProperties": true
+    },
+    "relationships": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "relation",
+          "record_id"
+        ],
+        "properties": {
+          "relation": {
+            "enum": [
+              "variant_of",
+              "same_template",
+              "same_scenario",
+              "derived_from",
+              "paired_with"
+            ]
+          },
+          "record_id": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      },
+      "description": "Cross-record targets must be checked by a future dataset-integrity validator; JSON Schema cannot guarantee referenced record IDs exist."
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "record_kind": {
+            "const": "external"
+          }
+        },
+        "required": [
+          "record_kind"
+        ]
+      },
+      "then": {
+        "properties": {
+          "source": {
+            "properties": {
+              "dataset": {
+                "type": "string",
+                "minLength": 1,
+                "not": {
+                  "const": "project_native"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "record_kind": {
+            "const": "project_native"
+          }
+        },
+        "required": [
+          "record_kind"
+        ]
+      },
+      "then": {
+        "properties": {
+          "source": {
+            "properties": {
+              "dataset": {
+                "const": "project_native"
+              }
+            }
+          }
+        }
+      }
+    }
+  ]
+}

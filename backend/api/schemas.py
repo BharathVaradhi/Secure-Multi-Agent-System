@@ -1,0 +1,30 @@
+"""Validated request and response models for workflow API calls."""
+
+from typing import List, Literal, Optional
+from pydantic import BaseModel, Field
+
+
+class WorkflowRequest(BaseModel):
+    """User input accepted by the workflow endpoint."""
+    query: str = Field(..., min_length=1, max_length=12000)
+    context: Optional[str] = Field(None, max_length=12000)
+    request_id: Optional[str] = Field(None, min_length=1, max_length=128)
+    test_mode: Optional[Literal["mid_workflow_prompt_injection"]] = None
+
+
+class WorkflowResponse(BaseModel):
+    """Safe workflow result returned to the caller."""
+    request_id: str
+    status: str
+    evidence: list = Field(default_factory=list)
+    analysis: Optional[dict] = None
+    proposal: Optional[dict] = None
+    errors: List[dict] = Field(default_factory=list)
+    security_decision: Optional[str] = None
+    blocking_component: Optional[str] = None
+    last_completed_stage: Optional[str] = None
+    blocked_stage: Optional[str] = None
+    not_executed: List[str] = Field(default_factory=list)
+    reason: Optional[str] = None
+    security_event: Optional[dict] = None
+    security_events: List[dict] = Field(default_factory=list)

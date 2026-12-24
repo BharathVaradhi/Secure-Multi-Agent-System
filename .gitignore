@@ -17,3 +17,22 @@ __pycache__/
 
 # Test cache
 .pytest_cache/
+
+# Frontend dependencies and builds
+node_modules/
+dist/
+
+# Python tooling
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Environment and local files
+.env.local
+*.log
+
+# Editor and OS files
+.idea/
+.DS_Store
+Thumbs.db

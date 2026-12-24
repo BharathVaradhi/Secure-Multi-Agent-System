@@ -31,6 +31,10 @@ class SecurityControlError(RuntimeError):
         "tool_execution_failed": "The tool operation failed safely.",
         "tool_result_invalid": "The tool returned an invalid result.",
         "tool_request_invalid": "Tool request failed validation.",
+        "invalid_test_mode": "Requested workflow test mode is not allowed.",
+        "mid_workflow_prompt_injection_blocked": "Malicious instructions detected in retrieved untrusted document content.",
+        "mid_workflow_invalid_evidence": "Retrieved evidence failed structural validation before analysis.",
+        "mid_workflow_screening_failed": "Mid-workflow content screening failed; processing was stopped.",
     }
 
     def __init__(self, code: str, decision: Optional[PolicyDecision] = None):

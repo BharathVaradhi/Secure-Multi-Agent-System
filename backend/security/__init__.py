@@ -11,6 +11,12 @@ from backend.security.identity import AgentIdentityRegistry, AgentRegistration, 
 from backend.security.input_gateway import (
     InputDecision, InputGateway, InputGatewayError, InputSecuredDocumentStore, InputStatus,
 )
+from backend.security.mid_workflow_guard import (
+    MidWorkflowBlockError, MidWorkflowSecurityEvent, MidWorkflowSecurityGuard,
+)
+from backend.security.test_fixtures import (
+    MID_WORKFLOW_TEST_MODE, PoisonedFixtureDocumentStore, validate_test_mode,
+)
 from backend.security.policy import (
     DEFAULT_ROLE_PERMISSIONS,
     DecisionOutcome,
@@ -31,6 +37,9 @@ __all__ = [
     "Permission", "PolicyDecision", "PolicyDecisionPoint", "PolicyEnforcementPoint",
     "ProtectedDocumentStore", "SecurityControlError",
     "InputDecision", "InputGateway", "InputGatewayError", "InputSecuredDocumentStore",
-    "InputStatus", "MemoryEntry", "ToolDefinition", "ToolGateway", "ToolGatewayError",
-    "ToolRegistry", "WorkflowMemory", "WorkflowMemoryError", "WorkflowMemoryGateway",
+    "InputStatus", "MemoryEntry", "MID_WORKFLOW_TEST_MODE", "MidWorkflowBlockError",
+    "MidWorkflowSecurityEvent", "MidWorkflowSecurityGuard", "PoisonedFixtureDocumentStore",
+    "ToolDefinition", "ToolGateway", "ToolGatewayError",
+    "ToolRegistry", "validate_test_mode", "WorkflowMemory", "WorkflowMemoryError",
+    "WorkflowMemoryGateway",
 ]

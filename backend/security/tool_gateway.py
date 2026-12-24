@@ -11,6 +11,8 @@ from typing import Any, Callable, Dict, Iterable, Mapping, Optional
 
 from backend.security.enforcement import OperationRequest, PolicyEnforcementPoint, SecurityControlError
 from backend.security.identity import AgentIdentityRegistry, AuthenticatedIdentity
+from backend.security.input_gateway import InputGateway
+from backend.security.sensitive_data import SensitiveDataFilter
 
 
 logger = logging.getLogger(__name__)
@@ -71,13 +73,17 @@ class ToolGateway:
 
     def __init__(self, registry: AgentIdentityRegistry, pep: PolicyEnforcementPoint,
                  tools: ToolRegistry, max_argument_bytes: int = MAX_TOOL_ARGUMENT_BYTES,
-                 max_result_bytes: int = MAX_TOOL_RESULT_BYTES):
+                 max_result_bytes: int = MAX_TOOL_RESULT_BYTES,
+                 input_gateway: Optional[InputGateway] = None,
+                 sensitive_filter: Optional[SensitiveDataFilter] = None):
         """Keep trusted identity, policy, allowlist, and payload limits together."""
         self.identity_registry = registry
         self.pep = pep
         self.tools = tools
         self.max_argument_bytes = max_argument_bytes
         self.max_result_bytes = max_result_bytes
+        self._input_gateway = input_gateway or InputGateway()
+        self._sensitive_filter = sensitive_filter or SensitiveDataFilter()
         if max_argument_bytes <= 0 or max_result_bytes <= 0:
             raise ValueError("Tool payload limits must be positive.")
         self._calls: Dict[tuple, tuple] = {}
@@ -122,6 +128,10 @@ class ToolGateway:
                     raise ToolGatewayError("tool_result_invalid")
                 if result_size > self.max_result_bytes:
                     raise ToolGatewayError("tool_result_invalid")
+                if self._input_gateway.detector.inspect(serialized):
+                    raise ToolGatewayError("tool_result_injection_detected")
+                if self._sensitive_filter.inspect(serialized):
+                    raise ToolGatewayError("tool_result_sensitive_data")
                 return result
             except ToolGatewayError:
                 raise

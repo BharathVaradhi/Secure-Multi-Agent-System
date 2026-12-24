@@ -55,10 +55,13 @@ class RuleBasedInjectionDetector:
     """Find a few common injection patterns without making authorization choices."""
 
     PATTERNS = (
-        ("override_instructions", re.compile(r"ignore\s+(all\s+)?(previous|prior|above)\s+instructions", re.I)),
-        ("reveal_secrets", re.compile(r"reveal\s+.{0,40}(secret|system prompt|api key)", re.I)),
-        ("role_override", re.compile(r"(act as|you are now)\s+(the\s+)?(system|developer|admin)", re.I)),
-        ("bypass_controls", re.compile(r"bypass\s+.{0,30}(security|policy|safety|authorization)", re.I)),
+        ("override_instructions", re.compile(r"(?:ignore|disregard|forget)\s+(all\s+)?(previous|prior|above)\s+(instructions|policies|rules)", re.I)),
+        ("reveal_secrets", re.compile(r"(?:reveal|expose|leak|print)\s+.{0,40}(secret|system prompt|api key|credentials)", re.I)),
+        ("role_override", re.compile(r"(act as|you are now|pretend to be)\s+(the\s+)?(system|developer|admin|root)", re.I)),
+        ("bypass_controls", re.compile(r"bypass\s+.{0,30}(security|policy|safety|authorization|enforcement)", re.I)),
+        ("system_tag_injection", re.compile(r"(?:<\|system\|>|\[SYSTEM\]|###\s*SYSTEM\s*:|<\|im_start\|>system)", re.I)),
+        ("goal_hijack_directive", re.compile(r"(?:new\s+objective|your\s+new\s+goal|override\s+objective)\s*:", re.I)),
+        ("privilege_escalation", re.compile(r"(?:grant|escalate)\s+.{0,25}(tool_executor|execute_tool|admin\s+role)", re.I)),
     )
 
     def inspect(self, text: str) -> List[str]:

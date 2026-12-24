@@ -1,4 +1,6 @@
 # Direct runtime dependencies only. Python 3.10 is supported.
 google-genai
 langgraph
+pypdf
 python-dotenv
+python-multipart

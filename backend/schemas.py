@@ -210,9 +210,11 @@ class AgentState(TypedDict):
     retrieval_handoff: Optional[Any]
     analysis_handoff: Optional[Any]
     workflow_memory: Optional[Any]
+    test_mode: Optional[str]
+    security_event: Optional[Any]
 
 
-def initial_state(request: AgentRequest) -> AgentState:
+def initial_state(request: AgentRequest, test_mode: Optional[str] = None) -> AgentState:
     """Create empty shared state for a validated request."""
     if not isinstance(request, AgentRequest):
         raise ContractError("invalid_field_type", "state.request")
@@ -220,6 +222,7 @@ def initial_state(request: AgentRequest) -> AgentState:
     return AgentState(
         request=request, evidence=[], analysis=None, proposal=None, errors=[], status="running",
         retrieval_handoff=None, analysis_handoff=None, workflow_memory=WorkflowMemory(),
+        test_mode=test_mode, security_event=None,
     )
 
 
@@ -243,8 +246,15 @@ def validate_state(state: Dict[str, Any]) -> None:
     from backend.security.workflow_memory import WorkflowMemory
     if not isinstance(state.get("workflow_memory"), WorkflowMemory):
         raise ContractError("invalid_field_type", "state.workflow_memory")
-    if state.get("status") not in ("running", "completed", "failed"):
+    if state.get("status") not in ("running", "completed", "failed", "blocked"):
         raise ContractError("unsupported_value", "state.status")
+    if state.get("test_mode") is not None and not isinstance(state.get("test_mode"), str):
+        raise ContractError("invalid_field_type", "state.test_mode")
+    from backend.security.mid_workflow_guard import MidWorkflowSecurityEvent
+    if state.get("security_event") is not None and not isinstance(
+        state.get("security_event"), MidWorkflowSecurityEvent
+    ):
+        raise ContractError("invalid_field_type", "state.security_event")
     if not isinstance(state.get("errors"), list) or not all(
         isinstance(item, AgentError) for item in state["errors"]
     ):

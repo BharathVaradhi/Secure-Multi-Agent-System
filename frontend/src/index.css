@@ -1,0 +1,219 @@
+@import "tailwindcss";
+@import "@xyflow/react/dist/style.css";
+
+@theme {
+  --font-sans: "Inter", ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+
+  --color-bg-base: var(--bg-base);
+  --color-bg-surface: var(--bg-surface);
+  --color-bg-elevated: var(--bg-elevated);
+  --color-bg-subtle: var(--bg-subtle);
+  --color-bg-header: var(--bg-header);
+
+  --color-border-subtle: var(--border-subtle);
+  --color-border-default: var(--border-default);
+  --color-border-strong: var(--border-strong);
+
+  --color-text-primary: var(--text-primary);
+  --color-text-secondary: var(--text-secondary);
+  --color-text-muted: var(--text-muted);
+
+  --color-accent: var(--accent);
+  --color-accent-hover: var(--accent-hover);
+  --color-accent-muted: var(--accent-muted);
+  --color-accent-border: var(--accent-border);
+
+  --color-status-success: var(--status-success);
+  --color-status-success-bg: var(--status-success-bg);
+  --color-status-success-border: var(--status-success-border);
+
+  --color-status-warning: var(--status-warning);
+  --color-status-warning-bg: var(--status-warning-bg);
+  --color-status-warning-border: var(--status-warning-border);
+
+  --color-status-error: var(--status-error);
+  --color-status-error-bg: var(--status-error-bg);
+  --color-status-error-border: var(--status-error-border);
+
+  --color-status-info: var(--status-info);
+  --color-status-info-bg: var(--status-info-bg);
+  --color-status-info-border: var(--status-info-border);
+
+  --color-status-neutral: var(--status-neutral);
+  --color-status-neutral-bg: var(--status-neutral-bg);
+  --color-status-neutral-border: var(--status-neutral-border);
+}
+
+:root,
+html.dark {
+  color-scheme: dark;
+  --bg-base: #0b0f17;
+  --bg-surface: #0f1522;
+  --bg-elevated: #141c2c;
+  --bg-subtle: #1a2436;
+  --bg-header: rgba(11, 15, 23, 0.78);
+
+  --border-subtle: rgba(148, 163, 184, 0.11);
+  --border-default: rgba(148, 163, 184, 0.18);
+  --border-strong: rgba(148, 163, 184, 0.30);
+
+  --text-primary: #e6ebf4;
+  --text-secondary: #a4b1c6;
+  --text-muted: #6f7f99;
+
+  --accent: #c43b49;
+  --accent-hover: #d64a58;
+  --accent-muted: rgba(196, 59, 73, 0.13);
+  --accent-border: rgba(196, 59, 73, 0.38);
+
+  --status-success: #38b07f;
+  --status-success-bg: rgba(56, 176, 127, 0.12);
+  --status-success-border: rgba(56, 176, 127, 0.30);
+
+  --status-warning: #d89f3c;
+  --status-warning-bg: rgba(216, 159, 60, 0.12);
+  --status-warning-border: rgba(216, 159, 60, 0.30);
+
+  --status-error: #d8515c;
+  --status-error-bg: rgba(216, 81, 92, 0.12);
+  --status-error-border: rgba(216, 81, 92, 0.32);
+
+  --status-info: #6292c8;
+  --status-info-bg: rgba(98, 146, 200, 0.12);
+  --status-info-border: rgba(98, 146, 200, 0.30);
+
+  --status-neutral: #8494ad;
+  --status-neutral-bg: rgba(132, 148, 173, 0.10);
+  --status-neutral-border: rgba(132, 148, 173, 0.24);
+}
+
+html.light {
+  color-scheme: light;
+  --bg-base: #f4f6fa;
+  --bg-surface: #ffffff;
+  --bg-elevated: #eef2f7;
+  --bg-subtle: #e5ebf3;
+  --bg-header: rgba(244, 246, 250, 0.82);
+
+  --border-subtle: rgba(15, 23, 42, 0.08);
+  --border-default: rgba(15, 23, 42, 0.14);
+  --border-strong: rgba(15, 23, 42, 0.24);
+
+  --text-primary: #111827;
+  --text-secondary: #435166;
+  --text-muted: #68768c;
+
+  --accent: #b32d3b;
+  --accent-hover: #9d2431;
+  --accent-muted: rgba(179, 45, 59, 0.10);
+  --accent-border: rgba(179, 45, 59, 0.30);
+
+  --status-success: #1b7f58;
+  --status-success-bg: rgba(27, 127, 88, 0.10);
+  --status-success-border: rgba(27, 127, 88, 0.25);
+
+  --status-warning: #a16f14;
+  --status-warning-bg: rgba(161, 111, 20, 0.10);
+  --status-warning-border: rgba(161, 111, 20, 0.28);
+
+  --status-error: #b72e3a;
+  --status-error-bg: rgba(183, 46, 58, 0.10);
+  --status-error-border: rgba(183, 46, 58, 0.28);
+
+  --status-info: #2d629a;
+  --status-info-bg: rgba(45, 98, 154, 0.10);
+  --status-info-border: rgba(45, 98, 154, 0.25);
+
+  --status-neutral: #58667d;
+  --status-neutral-bg: rgba(88, 102, 125, 0.09);
+  --status-neutral-border: rgba(88, 102, 125, 0.22);
+}
+
+@layer base {
+  * {
+    border-color: var(--border-subtle);
+  }
+
+  html {
+    font-family: var(--font-sans);
+    background-color: var(--bg-base);
+    color: var(--text-primary);
+    scroll-behavior: smooth;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  body {
+    min-height: 100vh;
+    background-color: var(--bg-base);
+    color: var(--text-primary);
+    background-image:
+      radial-gradient(ellipse 80% 50% at 50% -15%, rgba(30, 44, 68, 0.35), transparent 70%);
+  }
+
+  html.light body {
+    background-image:
+      radial-gradient(ellipse 80% 50% at 50% -15%, rgba(196, 59, 73, 0.04), transparent 70%);
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+}
+
+/* Subtle tactical grid pattern for hero & architecture canvas */
+.bg-grid-subtle {
+  background-image:
+    linear-gradient(to right, rgba(148, 163, 184, 0.05) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(148, 163, 184, 0.05) 1px, transparent 1px);
+  background-size: 40px 40px;
+}
+
+html.light .bg-grid-subtle {
+  background-image:
+    linear-gradient(to right, rgba(15, 23, 42, 0.05) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(15, 23, 42, 0.05) 1px, transparent 1px);
+  background-size: 40px 40px;
+}
+
+/* React Flow theme integration */
+.react-flow {
+  --xy-background-color: transparent;
+  --xy-node-border-radius: 6px;
+  --xy-edge-stroke: var(--border-strong);
+  --xy-controls-button-background-color: var(--bg-surface);
+  --xy-controls-button-background-color-hover: var(--bg-subtle);
+  --xy-controls-button-color: var(--text-primary);
+  --xy-controls-button-border-color: var(--border-default);
+  --xy-minimap-background-color: var(--bg-surface);
+}
+
+.react-flow__attribution {
+  background: var(--bg-surface) !important;
+  color: var(--text-muted) !important;
+  border-top-left-radius: 4px;
+  padding: 2px 6px !important;
+  font-size: 10px !important;
+}
+
+.react-flow__attribution a {
+  color: var(--text-secondary) !important;
+}
+
+/* Slim dark scrollbar */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.22);
+  border-radius: 4px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(148, 163, 184, 0.36);
+}

@@ -1,3 +1,4 @@
+# 1)Imports
 """Sequential LangGraph workflow with validated state and fail-stop propagation."""
 
 import logging
@@ -25,9 +26,20 @@ from backend.security.communication import CommunicationGateway
 from backend.security.message_schema import AnalysisHandoff, EvidenceHandoff, MessageType
 from backend.security.message_validator import DEFAULT_MAX_EVIDENCE_ITEMS, DEFAULT_MAX_MESSAGE_BYTES
 from backend.security.input_gateway import InputGateway, InputSecuredDocumentStore
+from backend.security.mid_workflow_guard import (
+    MidWorkflowBlockError,
+    MidWorkflowSecurityGuard,
+)
+from backend.security.test_fixtures import (
+    MID_WORKFLOW_TEST_MODE,
+    PoisonedFixtureDocumentStore,
+    validate_test_mode,
+)
 from backend.security.workflow_memory import WorkflowMemoryGateway
 
 logger = logging.getLogger(__name__)
+
+# 2)Initializes Agents and Security Infrastructure
 
 def build_graph(retrieval_agent=None, analysis_agent=None, action_agent=None, llm_client=None,
                 security_registry=None, policy_decision_point=None,
@@ -41,6 +53,7 @@ def build_graph(retrieval_agent=None, analysis_agent=None, action_agent=None, ll
     gateway = CommunicationGateway(registry, pep, max_message_bytes, max_evidence_items)
     input_gateway = input_gateway or InputGateway()
     memory_gateway = WorkflowMemoryGateway(pep, input_gateway)
+    mid_workflow_guard = MidWorkflowSecurityGuard(gateway, pep, input_gateway)
 
     # These IDs are trusted application configuration, never graph/request fields.
     identities = {
@@ -62,7 +75,7 @@ def build_graph(retrieval_agent=None, analysis_agent=None, action_agent=None, ll
 
     action_agent = action_agent or ActionAgent(llm_client)
 
-#This function executes an agent stage and handles errors.
+# 3)This function executes an agent stage and handles errors.
 
     def run_stage(state: Dict[str, Any], stage: str, operation):
         """Run one stage and turn safe failures into graph state."""
@@ -91,7 +104,7 @@ def build_graph(retrieval_agent=None, analysis_agent=None, action_agent=None, ll
         }})
         return {"errors": list(state.get("errors", [])) + [error], "status": "failed"}
 
-#This is where the Retrieval Agent works.
+# 4)This is where the Retrieval Agent works.
 
     def retrieval_node(state):
         """Read documents and submit evidence through the PEP."""
@@ -103,10 +116,23 @@ def build_graph(retrieval_agent=None, analysis_agent=None, action_agent=None, ll
             evidence = pep.execute(
                 identities["retrieval_agent"],
                 OperationRequest("read_documents", "documents:demo"),
-                lambda: retrieval_agent.retrieve(s["request"]),
+                lambda: (
+                    RetrievalAgent(
+                        ProtectedDocumentStore(
+                            PoisonedFixtureDocumentStore(),
+                            pep,
+                            identities["retrieval_agent"],
+                        )
+                    ).retrieve(s["request"])
+                    if s.get("test_mode") == MID_WORKFLOW_TEST_MODE
+                    else retrieval_agent.retrieve(s["request"])
+                ),
             )
-            # Keep injected/custom retrieval components behind the same document gate.
-            evidence = [input_gateway.require_document(item) for item in evidence]
+            # Keep ordinary injected/custom retrieval components behind the document gate.
+            # Only the explicitly validated backend test fixture proceeds untrusted to the
+            # dedicated mid_workflow_security boundary so indirect injection can be verified.
+            if s.get("test_mode") != MID_WORKFLOW_TEST_MODE:
+                evidence = [input_gateway.require_document(item) for item in evidence]
             submitted = pep.execute(
                 identities["retrieval_agent"],
                 OperationRequest("submit_evidence", "workflow:evidence"),
@@ -120,7 +146,63 @@ def build_graph(retrieval_agent=None, analysis_agent=None, action_agent=None, ll
             return {"evidence": submitted, "retrieval_handoff": message}
         return run_stage(state, "retrieval", retrieve)
 
-    # Now the retrieved evidence reaches the Analysis Agent.
+# 4b) Mid-workflow security enforcement boundary between Retrieval and Analysis
+
+    def mid_workflow_security_node(state):
+        """Inspect retrieved untrusted evidence and enforce PEP/PDP denial before Analysis."""
+        request = state["request"]
+        started = time.monotonic()
+        try:
+            event = mid_workflow_guard.inspect_and_enforce(
+                identities["analysis_agent"],
+                state.get("retrieval_handoff"),
+                request.request_id,
+            )
+            logger.info("agent_stage_completed", extra={"fields": {
+                "request_id": request.request_id,
+                "stage": "mid_workflow_security",
+                "duration_ms": round((time.monotonic() - started) * 1000),
+            }})
+            return {"security_event": event}
+        except MidWorkflowBlockError as exc:
+            error = AgentError(
+                exc.event.event_code,
+                "mid_workflow_security",
+                exc.event.reason,
+            )
+            logger.warning("agent_stage_blocked", extra={"fields": {
+                "request_id": request.request_id,
+                "stage": "mid_workflow_security",
+                "error_code": error.code,
+                "policy_outcome": exc.event.policy_outcome,
+            }})
+            return {
+                "errors": list(state.get("errors", [])) + [error],
+                "security_event": exc.event,
+                "status": "blocked",
+            }
+        except SecurityControlError as exc:
+            error = AgentError(exc.code, "mid_workflow_security", str(exc))
+            logger.warning("agent_stage_failed", extra={"fields": {
+                "request_id": request.request_id,
+                "stage": "mid_workflow_security",
+                "error_code": error.code,
+            }})
+            return {"errors": list(state.get("errors", [])) + [error], "status": "failed"}
+        except Exception:
+            error = AgentError(
+                "mid_workflow_screening_failed",
+                "mid_workflow_security",
+                "Mid-workflow security check failed safely.",
+            )
+            logger.warning("agent_stage_failed", extra={"fields": {
+                "request_id": request.request_id,
+                "stage": "mid_workflow_security",
+                "error_code": error.code,
+            }})
+            return {"errors": list(state.get("errors", [])) + [error], "status": "failed"}
+
+# 5)Now the retrieved evidence reaches the Analysis Agent.
 
     def analysis_node(state):
         """Authorize evidence access and analysis production through the PEP."""
@@ -156,6 +238,8 @@ def build_graph(retrieval_agent=None, analysis_agent=None, action_agent=None, ll
             return {"analysis": result, "analysis_handoff": message}
         return run_stage(state, "analysis", analyze)
 
+# 6)Action node generates a proposal
+
     def action_node(state):
         """Authorize creation of an action proposal before calling the agent."""
         def propose(s):
@@ -177,42 +261,58 @@ def build_graph(retrieval_agent=None, analysis_agent=None, action_agent=None, ll
             return changes
         return dict(changes, status="completed")
 
+# 7)Controls workflow routing and validates input
     def route(state):
-        """Stop the graph after any failed or denied stage."""
+        """Stop the graph after any failed, denied, or blocked stage."""
+        if state.get("status") == "blocked":
+            return "blocked"
         return "failed" if state.get("status") == "failed" else "continue"
 
     def input_node(state):
         """Recheck graph state so direct graph invocation cannot bypass input screening."""
         def validate_input(current):
             """Replace the incoming request with its normalized accepted contract."""
+            validated_mode = validate_test_mode(current.get("test_mode"))
             request = input_gateway.require_request(
                 current["request"].query,
                 current["request"].context,
                 current["request"].request_id,
             )
-            return {"request": request}
+            return {"request": request, "test_mode": validated_mode}
         return run_stage(state, "input", validate_input)
 
+# 8)Constructs and connects the LangGraph workflow
     graph = StateGraph(AgentState)
     graph.add_node("input_validation", input_node)
     graph.add_node("retrieval", retrieval_node)
+    graph.add_node("mid_workflow_security", mid_workflow_security_node)
     graph.add_node("analysis", analysis_node)
     graph.add_node("action_proposal", action_node)
     #This is where LangGraph connects everything
     graph.add_edge(START, "input_validation")
-    graph.add_conditional_edges("input_validation", route, {"continue": "retrieval", "failed": END})
-    graph.add_conditional_edges("retrieval", route, {"continue": "analysis", "failed": END})
-    graph.add_conditional_edges("analysis", route, {"continue": "action_proposal", "failed": END})
+    graph.add_conditional_edges(
+        "input_validation", route, {"continue": "retrieval", "failed": END, "blocked": END}
+    )
+    graph.add_conditional_edges(
+        "retrieval", route, {"continue": "mid_workflow_security", "failed": END, "blocked": END}
+    )
+    graph.add_conditional_edges(
+        "mid_workflow_security", route, {"continue": "analysis", "failed": END, "blocked": END}
+    )
+    graph.add_conditional_edges(
+        "analysis", route, {"continue": "action_proposal", "failed": END, "blocked": END}
+    )
     graph.add_edge("action_proposal", END)
     return graph.compile()
 
-
+ # 9)Runs the complete workflow and validates the result
 def run_workflow(query: str, context: Optional[str] = None, request_id: Optional[str] = None,
-                 graph=None, input_gateway=None):
+                 graph=None, input_gateway=None, test_mode: Optional[str] = None):
     """Validate a request, run the graph, and validate its final state."""
+    validated_mode = validate_test_mode(test_mode)
     request_id = request_id or str(uuid.uuid4())
     request = (input_gateway or InputGateway()).require_request(query, context, request_id)
-    state = initial_state(request)
+    state = initial_state(request, test_mode=validated_mode)
     validate_state(state)
     workflow = graph or build_graph(input_gateway=input_gateway)
     result = workflow.invoke(state)
