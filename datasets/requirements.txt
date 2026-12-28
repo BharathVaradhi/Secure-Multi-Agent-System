@@ -1,0 +1,6 @@
+# Optional dependencies for dataset preparation scripts and datasets/tests/test_adapters.py.
+# Install separately when running dataset adapter tests or regeneration checks:
+#   pip install -r datasets/requirements.txt
+jsonschema
+pyarrow
+PyYAML

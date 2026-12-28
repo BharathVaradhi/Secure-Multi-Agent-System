@@ -101,7 +101,7 @@ export function HomePage() {
 
             <div className="space-y-3">
               <h1 className="text-3xl font-semibold tracking-tight text-text-primary sm:text-4xl lg:text-[42px] lg:leading-[1.12]">
-                {BRANDING.name} — Multi-Agent Security Operations Console
+                Multi-Agent Security Operations Console
               </h1>
               <p className="max-w-2xl text-sm sm:text-base leading-relaxed text-text-secondary">
                 {BRANDING.tagline}. Execute real isolated workflows, inspect untrusted evidence

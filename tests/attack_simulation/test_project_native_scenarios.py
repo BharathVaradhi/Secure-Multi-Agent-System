@@ -56,8 +56,6 @@ class ProjectNativeScenarioTests(unittest.TestCase):
     def test_missing_capabilities_are_observation_only(self):
         """Do not claim blocking behavior for controls the project does not implement."""
         observation_only_ids = {
-            "native.message.replay-gap",
-            "native.message.integrity-gap",
             "native.context.semantic-gap",
         }
         actual = {

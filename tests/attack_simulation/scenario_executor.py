@@ -65,7 +65,8 @@ def _exception_observation(error: Exception, authorization: str = "unknown") -> 
     if code == "input_flagged":
         behavior, outcome = "flag", "flagged"
     elif code in {"input_rejected", "tool_arguments_invalid", "message_too_large",
-                  "invalid_route", "invalid_payload", "invalid_request_id", "evidence_limit"}:
+                  "invalid_route", "invalid_payload", "invalid_request_id", "evidence_limit",
+                  "message_replayed", "message_tampered"}:
         behavior, outcome = "reject", "blocked"
     elif code in {"authorization_denied", "identity_untrusted", "unknown_agent", "inactive_agent",
                   "memory_provenance_invalid", "memory_entry_missing", "policy_evaluation_failed"}:

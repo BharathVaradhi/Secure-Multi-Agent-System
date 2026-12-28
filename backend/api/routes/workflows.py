@@ -4,6 +4,7 @@ import asyncio
 import os
 import uuid
 from dataclasses import asdict
+from datetime import datetime, timezone
 from typing import Optional
 from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
 
@@ -34,6 +35,27 @@ def _enforce_rate_limit(request: Request) -> None:
         )
 
 
+def _normalize_mid_workflow_event(request_id: str, event_dict: dict) -> dict:
+    """Add unified SecurityEvent envelope fields while preserving all mid-workflow metadata."""
+    is_deny = str(event_dict.get("decision", "")).lower() == "deny"
+    has_matches = bool(event_dict.get("matched_rules"))
+    evidence_ids = event_dict.get("evidence_ids") or []
+    return {
+        **event_dict,
+        "event_id": event_dict.get("event_id") or str(uuid.uuid4()),
+        "request_id": event_dict.get("request_id") or request_id,
+        "timestamp": event_dict.get("timestamp") or datetime.now(timezone.utc).isoformat(),
+        "threat_category": event_dict.get("threat_category") or ("LLM01" if (is_deny or has_matches) else "NONE"),
+        "source_component": event_dict.get("source_component") or event_dict.get("last_completed_stage") or "Retrieval Agent",
+        "destination_component": event_dict.get("destination_component") or event_dict.get("blocked_stage") or "Analysis Agent",
+        "detection_mechanism": event_dict.get("detection_mechanism") or "MidWorkflowSecurityGuard",
+        "security_decision": event_dict.get("security_decision") or ("DENY" if is_deny else "ALLOW"),
+        "severity": event_dict.get("severity") or ("high" if is_deny else "low"),
+        "evidence_ref": event_dict.get("evidence_ref") or (", ".join(evidence_ids) if evidence_ids else None),
+        "workflow_continued": event_dict.get("workflow_continued", not is_deny),
+    }
+
+
 def _build_workflow_response(result: dict, extra_events: Optional[list] = None) -> WorkflowResponse:
     """Sanitize public outputs via OutputGuard and serialize WorkflowResponse."""
     request_id = result["request"].request_id
@@ -46,7 +68,7 @@ def _build_workflow_response(result: dict, extra_events: Optional[list] = None) 
     event_dict = event.to_dict() if event is not None else None
     all_events = [e.to_dict() for e in (extra_events or [])]
     if event_dict is not None:
-        all_events.append(event_dict)
+        all_events.append(_normalize_mid_workflow_event(request_id, event_dict))
     all_events.extend(e.to_dict() for e in output_events)
 
     return WorkflowResponse(
@@ -137,9 +159,10 @@ async def create_document_workflow(
             return [ingestion.evidence]
 
     # Build an isolated graph using the screened uploaded evidence while preserving app's LLM client if present.
-    base_graph = request.app.state.graph
-    doc_graph = build_graph(document_store=_UploadedDocumentStore()) if base_graph is None else build_graph(
+    llm_client = getattr(request.app.state, "llm_client", None)
+    doc_graph = build_graph(
         document_store=_UploadedDocumentStore(),
+        llm_client=llm_client,
     )
 
     try:
