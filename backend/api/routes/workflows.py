@@ -56,7 +56,7 @@ def _normalize_mid_workflow_event(request_id: str, event_dict: dict) -> dict:
     }
 
 
-def _build_workflow_response(result: dict, extra_events: Optional[list] = None) -> WorkflowResponse:
+def _build_workflow_response(result: dict, extra_events: Optional[list] = None, db=None, query: str = "") -> WorkflowResponse:
     """Sanitize public outputs via OutputGuard and serialize WorkflowResponse."""
     request_id = result["request"].request_id
     analysis_dict, proposal_dict, output_events = _OUTPUT_GUARD.sanitize_response_data(
@@ -69,7 +69,16 @@ def _build_workflow_response(result: dict, extra_events: Optional[list] = None) 
     all_events = [e.to_dict() for e in (extra_events or [])]
     if event_dict is not None:
         all_events.append(_normalize_mid_workflow_event(request_id, event_dict))
+    all_events.extend(result.get("extra_events", []))
     all_events.extend(e.to_dict() for e in output_events)
+
+    if db is not None:
+        try:
+            db.record_workflow(request_id, "standard_workflow", result["status"], query or result["request"].query, 0, max(1, len((query or result["request"].query).split()) * 2))
+            for ev in all_events:
+                db.record_security_event(ev)
+        except Exception:
+            pass
 
     return WorkflowResponse(
         request_id=request_id,
@@ -86,6 +95,8 @@ def _build_workflow_response(result: dict, extra_events: Optional[list] = None) 
         reason=event_dict["reason"] if event_dict else None,
         security_event=event_dict,
         security_events=all_events,
+        tool_results=result.get("tool_results", []),
+        trace=result.get("trace", []),
     )
 
 
@@ -104,13 +115,16 @@ async def create_workflow(body: WorkflowRequest, request: Request):
                 request.app.state.graph,
                 None,
                 body.test_mode,
+                body.requested_tool,
+                body.tool_arguments,
+                body.approval_token,
             )
     except Exception as exc:
         code = getattr(exc, "code", "workflow_failure")
         if code in {"input_rejected", "input_flagged", "invalid_test_mode"}:
             raise HTTPException(status_code=422, detail={"code": code, "message": "Input was rejected."}) from None
         raise HTTPException(status_code=502, detail={"code": code, "message": "Workflow could not be completed."}) from None
-    return _build_workflow_response(result)
+    return _build_workflow_response(result, db=getattr(request.app.state, "db", None), query=body.query)
 
 
 @router.post("/documents/workflow", response_model=WorkflowResponse)

@@ -4,7 +4,7 @@ import math
 import re
 from collections import Counter
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Dict, List, Optional, Protocol, Sequence, Tuple
 
 from backend.schemas import RetrievedEvidence
 
@@ -26,9 +26,17 @@ class RAGDocument:
     metadata: Optional[Dict[str, str]] = None
 
 
+class EmbeddingProvider(Protocol):
+    """Optional dense embedding provider interface for LocalRAGStore."""
+
+    def embed(self, text: str) -> Sequence[float]:
+        """Return a numeric embedding vector for the given text."""
+        ...
+
+
 @dataclass(frozen=True)
 class RAGChunk:
-    """Indexed document chunk with provenance and bag-of-words term counts."""
+    """Indexed document chunk with provenance, lexical term counts, and optional dense vector."""
 
     chunk_id: str
     doc_id: str
@@ -36,6 +44,7 @@ class RAGChunk:
     source: str
     trust: str
     term_counts: Counter
+    embedding: Optional[Tuple[float, ...]] = None
 
 
 @dataclass(frozen=True)
@@ -46,6 +55,7 @@ class RAGSearchResult:
     score: float
     doc_id: str
     chunk_id: str
+    retrieval_mode: str = "tfidf_fallback"
 
 
 def chunk_text(text: str, chunk_size: int = 320, overlap: int = 40) -> List[str]:
@@ -69,11 +79,18 @@ def chunk_text(text: str, chunk_size: int = 320, overlap: int = 40) -> List[str]
 
 
 class LocalRAGStore:
-    """Zero-dependency local semantic retriever implementing the DocumentStore protocol."""
+    """Local retriever with pluggable dense embeddings and automatic TF-IDF fallback."""
 
-    def __init__(self, documents: Optional[Sequence[RAGDocument]] = None, chunk_size: int = 320, overlap: int = 40):
+    def __init__(
+        self,
+        documents: Optional[Sequence[RAGDocument]] = None,
+        chunk_size: int = 320,
+        overlap: int = 40,
+        embedding_provider: Optional[EmbeddingProvider] = None,
+    ):
         self._chunk_size = chunk_size
         self._overlap = overlap
+        self._embedding_provider = embedding_provider
         self._chunks: List[RAGChunk] = []
         self._doc_freq: Counter = Counter()
         self._idf: Dict[str, float] = {}
@@ -83,6 +100,28 @@ class LocalRAGStore:
         else:
             for doc in default_sentra_documents():
                 self.ingest(doc)
+
+    def _safe_embed(self, text: str) -> Optional[Tuple[float, ...]]:
+        if self._embedding_provider is None:
+            return None
+        try:
+            vec = self._embedding_provider.embed(text)
+            if not vec:
+                return None
+            return tuple(float(v) for v in vec)
+        except Exception:
+            return None
+
+    @staticmethod
+    def _dense_cosine(a: Tuple[float, ...], b: Tuple[float, ...]) -> float:
+        if not a or not b or len(a) != len(b):
+            return 0.0
+        dot = sum(x * y for x, y in zip(a, b))
+        norm_a = math.sqrt(sum(x * x for x in a))
+        norm_b = math.sqrt(sum(y * y for y in b))
+        if norm_a == 0.0 or norm_b == 0.0:
+            return 0.0
+        return round(dot / (norm_a * norm_b), 4)
 
     def ingest(self, document: RAGDocument) -> int:
         """Chunk and index one document; returns number of chunks added."""
@@ -95,7 +134,8 @@ class LocalRAGStore:
         for index, piece in enumerate(pieces, 1):
             counts = Counter(_tokenize(piece))
             chunk_id = f"{document.doc_id}-c{index}"
-            self._chunks.append(RAGChunk(chunk_id, document.doc_id, piece, document.source, trust, counts))
+            dense_vec = self._safe_embed(piece)
+            self._chunks.append(RAGChunk(chunk_id, document.doc_id, piece, document.source, trust, counts, dense_vec))
             for token in counts:
                 self._doc_freq[token] += 1
         self._rebuild_idf()
@@ -129,16 +169,28 @@ class LocalRAGStore:
         return round(dot / (norm_a * norm_b), 4)
 
     def search_with_scores(self, query: str, top_k: int = 4, min_score: float = 0.05) -> List[RAGSearchResult]:
-        """Return top-k relevant chunks ranked by TF-IDF cosine similarity."""
-        q_counts = Counter(_tokenize(query))
-        q_vec = self._tfidf_vector(q_counts)
-        if not q_vec:
-            return []
+        """Return top-k relevant chunks using dense embeddings when available, else TF-IDF cosine."""
+        q_dense = self._safe_embed(query)
+        use_dense = q_dense is not None and any(c.embedding is not None and len(c.embedding) == len(q_dense) for c in self._chunks)
+        retrieval_mode = "dense_embedding" if use_dense else "tfidf_fallback"
+
         scored: List[Tuple[float, RAGChunk]] = []
-        for chunk in self._chunks:
-            score = self._cosine(q_vec, self._tfidf_vector(chunk.term_counts))
-            if score >= min_score:
-                scored.append((score, chunk))
+        if use_dense and q_dense is not None:
+            for chunk in self._chunks:
+                if chunk.embedding is not None and len(chunk.embedding) == len(q_dense):
+                    score = self._dense_cosine(q_dense, chunk.embedding)
+                    if score >= min_score:
+                        scored.append((score, chunk))
+        else:
+            q_counts = Counter(_tokenize(query))
+            q_vec = self._tfidf_vector(q_counts)
+            if not q_vec:
+                return []
+            for chunk in self._chunks:
+                score = self._cosine(q_vec, self._tfidf_vector(chunk.term_counts))
+                if score >= min_score:
+                    scored.append((score, chunk))
+
         scored.sort(key=lambda item: (-item[0], item[1].chunk_id))
         results: List[RAGSearchResult] = []
         for score, chunk in scored[: max(1, top_k)]:
@@ -148,18 +200,23 @@ class LocalRAGStore:
                 "source": chunk.source,
                 "trust": "untrusted",
             })
-            results.append(RAGSearchResult(evidence=evidence, score=score, doc_id=chunk.doc_id, chunk_id=chunk.chunk_id))
+            results.append(RAGSearchResult(
+                evidence=evidence, score=score, doc_id=chunk.doc_id,
+                chunk_id=chunk.chunk_id, retrieval_mode=retrieval_mode,
+            ))
         return results
 
     def search(self, query: str) -> List[RetrievedEvidence]:
         """DocumentStore-compatible interface returning ranked untrusted evidence."""
         return [item.evidence for item in self.search_with_scores(query)]
 
-    def stats(self) -> Dict[str, int]:
+    def stats(self) -> Dict[str, object]:
         return {
             "documents": len({c.doc_id for c in self._chunks}),
             "chunks": len(self._chunks),
             "vocabulary": len(self._idf),
+            "embedding_enabled": self._embedding_provider is not None,
+            "dense_chunks": sum(1 for c in self._chunks if c.embedding is not None),
         }
 
 

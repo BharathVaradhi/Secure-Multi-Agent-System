@@ -45,7 +45,7 @@ def build_graph(retrieval_agent=None, analysis_agent=None, action_agent=None, ll
                 security_registry=None, policy_decision_point=None,
                 max_message_bytes=DEFAULT_MAX_MESSAGE_BYTES,
                 max_evidence_items=DEFAULT_MAX_EVIDENCE_ITEMS, input_gateway=None,
-                document_store=None):
+                document_store=None, database=None, mcp_client=None):
     """Build the pipeline with registry-bound identities and PEP-gated operations."""
     registry = security_registry or AgentIdentityRegistry()
     pdp = policy_decision_point or PolicyDecisionPoint()
@@ -143,7 +143,19 @@ def build_graph(retrieval_agent=None, analysis_agent=None, action_agent=None, ll
                 identities["retrieval_agent"], identities["analysis_agent"],
                 s["request"].request_id, MessageType.EVIDENCE_HANDOFF, handoff,
             )
-            return {"evidence": submitted, "retrieval_handoff": message}
+            if database is not None:
+                from backend.security.message_validator import _message_data
+                import json as _json
+                size_bytes = len(_json.dumps(_message_data(message), ensure_ascii=False).encode("utf-8"))
+                database.record_message(
+                    s["request"].request_id, "retrieval_agent", "analysis_agent",
+                    MessageType.EVIDENCE_HANDOFF.value, size_bytes, True, message.message_id,
+                )
+            return {
+                "evidence": submitted,
+                "retrieval_handoff": message,
+                "trace": list(s.get("trace", [])) + ["retrieval"],
+            }
         return run_stage(state, "retrieval", retrieve)
 
 # 4b) Mid-workflow security enforcement boundary between Retrieval and Analysis
@@ -163,7 +175,10 @@ def build_graph(retrieval_agent=None, analysis_agent=None, action_agent=None, ll
                 "stage": "mid_workflow_security",
                 "duration_ms": round((time.monotonic() - started) * 1000),
             }})
-            return {"security_event": event}
+            return {
+                "security_event": event,
+                "trace": list(state.get("trace", [])) + ["mid_workflow_security"],
+            }
         except MidWorkflowBlockError as exc:
             error = AgentError(
                 exc.event.event_code,
@@ -235,7 +250,19 @@ def build_graph(retrieval_agent=None, analysis_agent=None, action_agent=None, ll
                 identities["analysis_agent"], identities["action_agent"],
                 s["request"].request_id, MessageType.ANALYSIS_HANDOFF, analysis_handoff,
             )
-            return {"analysis": result, "analysis_handoff": message}
+            if database is not None:
+                from backend.security.message_validator import _message_data
+                import json as _json
+                size_bytes = len(_json.dumps(_message_data(message), ensure_ascii=False).encode("utf-8"))
+                database.record_message(
+                    s["request"].request_id, "analysis_agent", "action_agent",
+                    MessageType.ANALYSIS_HANDOFF.value, size_bytes, True, message.message_id,
+                )
+            return {
+                "analysis": result,
+                "analysis_handoff": message,
+                "trace": list(s.get("trace", [])) + ["analysis"],
+            }
         return run_stage(state, "analysis", analyze)
 
 # 6)Action node generates a proposal
@@ -255,11 +282,65 @@ def build_graph(retrieval_agent=None, analysis_agent=None, action_agent=None, ll
                     handoff.analysis, list(handoff.evidence_ids)
                 ),
             )
-            return {"proposal": proposal}
+            return {
+                "proposal": proposal,
+                "trace": list(s.get("trace", [])) + ["action_proposal"],
+            }
         changes = run_stage(state, "action_proposal", propose)
         if changes.get("status") == "failed":
             return changes
-        return dict(changes, status="completed")
+        return dict(changes, status="running" if (mcp_client is not None and state.get("requested_tool")) else "completed")
+
+    def mcp_tools_node(state):
+        """Discover tools via MCP (screening descriptions) and run requested tool through MCP."""
+        def execute_mcp(s):
+            tool_name = s.get("requested_tool")
+            tool_args = s.get("tool_arguments") or {}
+            approval_token = s.get("approval_token")
+            rid = s["request"].request_id
+            extra_events = list(s.get("extra_events", []))
+            tool_results = list(s.get("tool_results", []))
+            new_trace = list(s.get("trace", []))
+
+            safe_tools, flagged_tools = mcp_client.list_tools()
+            new_trace.append("mcp_tool_discovery")
+            from backend.security.events import SecurityEvent
+            for ft in flagged_tools:
+                ev = SecurityEvent(
+                    request_id=rid, threat_category="ASI02",
+                    source_component="MCPServer", destination_component="AnalysisAgent",
+                    detection_mechanism="MCPProtocolClient.description_screen",
+                    security_decision="FILTER", severity="high",
+                    matched_rules=tuple(ft.get("matched_rules", ())),
+                    reason=f"Quarantined MCP tool '{ft.get('name')}' due to suspicious description.",
+                    workflow_continued=True,
+                ).to_dict()
+                extra_events.append(ev)
+                if database is not None:
+                    database.record_security_event(ev)
+
+            if tool_name:
+                safe_names = {t["name"] for t in safe_tools}
+                if tool_name not in safe_names:
+                    tool_results.append({"tool": tool_name, "is_error": True, "data": {"error": "tool_not_available_or_quarantined"}})
+                else:
+                    call_out = mcp_client.call_tool(
+                        name=tool_name, arguments=tool_args, request_id=rid,
+                        approval_token=approval_token,
+                    )
+                    tool_results.append({"tool": tool_name, **call_out})
+                new_trace.append("mcp_tool_execution")
+
+            return {
+                "tool_results": tool_results,
+                "extra_events": extra_events,
+                "trace": new_trace,
+                "status": "completed",
+            }
+        changes = run_stage(state, "mcp_tools", execute_mcp)
+        if changes.get("status") == "failed":
+            return changes
+        return changes
 
 # 7)Controls workflow routing and validates input
     def route(state):
@@ -278,7 +359,11 @@ def build_graph(retrieval_agent=None, analysis_agent=None, action_agent=None, ll
                 current["request"].context,
                 current["request"].request_id,
             )
-            return {"request": request, "test_mode": validated_mode}
+            return {
+                "request": request,
+                "test_mode": validated_mode,
+                "trace": list(current.get("trace", [])) + ["input_validation"],
+            }
         return run_stage(state, "input", validate_input)
 
 # 8)Constructs and connects the LangGraph workflow
@@ -288,6 +373,7 @@ def build_graph(retrieval_agent=None, analysis_agent=None, action_agent=None, ll
     graph.add_node("mid_workflow_security", mid_workflow_security_node)
     graph.add_node("analysis", analysis_node)
     graph.add_node("action_proposal", action_node)
+    graph.add_node("mcp_tools", mcp_tools_node)
     #This is where LangGraph connects everything
     graph.add_edge(START, "input_validation")
     graph.add_conditional_edges(
@@ -302,17 +388,34 @@ def build_graph(retrieval_agent=None, analysis_agent=None, action_agent=None, ll
     graph.add_conditional_edges(
         "analysis", route, {"continue": "action_proposal", "failed": END, "blocked": END}
     )
-    graph.add_edge("action_proposal", END)
+
+    def after_action(state):
+        if state.get("status") == "failed":
+            return "failed"
+        if mcp_client is not None and state.get("requested_tool"):
+            return "mcp_tools"
+        return "done"
+
+    graph.add_conditional_edges(
+        "action_proposal", after_action, {"mcp_tools": "mcp_tools", "failed": END, "done": END}
+    )
+    graph.add_edge("mcp_tools", END)
     return graph.compile()
 
  # 9)Runs the complete workflow and validates the result
 def run_workflow(query: str, context: Optional[str] = None, request_id: Optional[str] = None,
-                 graph=None, input_gateway=None, test_mode: Optional[str] = None):
+                 graph=None, input_gateway=None, test_mode: Optional[str] = None,
+                 requested_tool: Optional[str] = None, tool_arguments: Optional[Dict[str, Any]] = None,
+                 approval_token: Optional[str] = None):
     """Validate a request, run the graph, and validate its final state."""
     validated_mode = validate_test_mode(test_mode)
     request_id = request_id or str(uuid.uuid4())
     request = (input_gateway or InputGateway()).require_request(query, context, request_id)
-    state = initial_state(request, test_mode=validated_mode)
+    state = initial_state(
+        request, test_mode=validated_mode,
+        requested_tool=requested_tool, tool_arguments=tool_arguments,
+        approval_token=approval_token,
+    )
     validate_state(state)
     workflow = graph or build_graph(input_gateway=input_gateway)
     result = workflow.invoke(state)

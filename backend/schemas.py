@@ -212,9 +212,21 @@ class AgentState(TypedDict):
     workflow_memory: Optional[Any]
     test_mode: Optional[str]
     security_event: Optional[Any]
+    requested_tool: Optional[str]
+    tool_arguments: Optional[Dict[str, Any]]
+    approval_token: Optional[str]
+    tool_results: List[Dict[str, Any]]
+    trace: List[str]
+    extra_events: List[Dict[str, Any]]
 
 
-def initial_state(request: AgentRequest, test_mode: Optional[str] = None) -> AgentState:
+def initial_state(
+    request: AgentRequest,
+    test_mode: Optional[str] = None,
+    requested_tool: Optional[str] = None,
+    tool_arguments: Optional[Dict[str, Any]] = None,
+    approval_token: Optional[str] = None,
+) -> AgentState:
     """Create empty shared state for a validated request."""
     if not isinstance(request, AgentRequest):
         raise ContractError("invalid_field_type", "state.request")
@@ -223,6 +235,8 @@ def initial_state(request: AgentRequest, test_mode: Optional[str] = None) -> Age
         request=request, evidence=[], analysis=None, proposal=None, errors=[], status="running",
         retrieval_handoff=None, analysis_handoff=None, workflow_memory=WorkflowMemory(),
         test_mode=test_mode, security_event=None,
+        requested_tool=requested_tool, tool_arguments=tool_arguments,
+        approval_token=approval_token, tool_results=[], trace=[], extra_events=[],
     )
 
 

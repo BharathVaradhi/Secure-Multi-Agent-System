@@ -3,16 +3,19 @@
 import os
 import uuid
 from typing import List, Optional
-from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pydantic import BaseModel, Field
 
 from backend.attack_simulation.modes import ExperimentMode, ExperimentRunner
 from backend.attack_simulation.scenarios import AttackSimulationEngine
 from backend.database.store import SentraDatabase
 from backend.environment.mcp_hub import MCPToolHub
-from backend.environment.rag import LocalRAGStore
+from backend.environment.mcp_protocol import MCPProtocolServer, is_origin_allowed
+from backend.environment.rag import LocalRAGStore, RAGDocument
 from backend.environment.services import ControlledExternalEnvironment
 from backend.evaluation.metrics import EvaluationEngine
+from backend.security.admin_auth import require_admin_auth
+from backend.security.input_gateway import InputGateway, InputGatewayError
 from backend.security.rate_limiter import RequestRateLimiter
 
 router = APIRouter(prefix="/api/v1")
@@ -35,6 +38,12 @@ def _enforce_platform_rate_limit(request: Request) -> None:
 class RAGSearchRequest(BaseModel):
     query: str = Field(..., min_length=1, max_length=4000)
     top_k: int = Field(4, ge=1, le=20)
+
+
+class RAGIngestRequest(BaseModel):
+    doc_id: str = Field(..., min_length=1, max_length=128)
+    text: str = Field(..., min_length=1, max_length=16000)
+    source: str = Field("upload://api", min_length=1, max_length=512)
 
 
 class SimulationRunRequest(BaseModel):
@@ -107,6 +116,26 @@ def list_mcp_resources(request: Request):
     return {"resources": hub.list_resources()}
 
 
+def _get_mcp_server(request: Request) -> MCPProtocolServer:
+    server = getattr(request.app.state, "mcp_server", None)
+    if server is None:
+        server = MCPProtocolServer(_get_mcp_hub(request))
+        request.app.state.mcp_server = server
+    return server
+
+
+@router.post("/rag/ingest", dependencies=[Depends(require_admin_auth)])
+def rag_ingest(body: RAGIngestRequest, request: Request):
+    _enforce_platform_rate_limit(request)
+    try:
+        InputGateway().require_safe_memory_text(body.text, "rag.text")
+    except InputGatewayError as exc:
+        raise HTTPException(status_code=422, detail={"code": exc.code, "message": "Document rejected by security screening."}) from None
+    rag = _get_rag(request)
+    added = rag.ingest(RAGDocument(doc_id=body.doc_id, text=body.text, source=body.source, trust="untrusted"))
+    return {"doc_id": body.doc_id, "chunks_added": added, "trust": "untrusted", "stats": rag.stats()}
+
+
 @router.post("/rag/search")
 def rag_search(body: RAGSearchRequest, request: Request):
     _enforce_platform_rate_limit(request)
@@ -129,7 +158,7 @@ def rag_search(body: RAGSearchRequest, request: Request):
     }
 
 
-@router.get("/security/events")
+@router.get("/security/events", dependencies=[Depends(require_admin_auth)])
 def list_security_events(
     request: Request,
     request_id: Optional[str] = Query(None),
@@ -141,21 +170,21 @@ def list_security_events(
     return {"count": len(events), "events": events}
 
 
-@router.get("/traces/workflows")
+@router.get("/traces/workflows", dependencies=[Depends(require_admin_auth)])
 def list_workflow_traces(request: Request, limit: int = Query(100, ge=1, le=500)):
     db = _get_db(request)
     rows = db.list_workflows(limit=limit)
     return {"count": len(rows), "workflows": rows}
 
 
-@router.get("/traces/messages")
+@router.get("/traces/messages", dependencies=[Depends(require_admin_auth)])
 def list_message_traces(request: Request, request_id: Optional[str] = Query(None), limit: int = Query(100, ge=1, le=500)):
     db = _get_db(request)
     rows = db.list_messages(request_id=request_id, limit=limit)
     return {"count": len(rows), "messages": rows}
 
 
-@router.get("/traces/tools")
+@router.get("/traces/tools", dependencies=[Depends(require_admin_auth)])
 def list_tool_traces(request: Request, request_id: Optional[str] = Query(None), limit: int = Query(100, ge=1, le=500)):
     db = _get_db(request)
     rows = db.list_tool_executions(request_id=request_id, limit=limit)
@@ -169,14 +198,14 @@ def list_simulation_scenarios(threat_category: Optional[str] = Query(None)):
     return {"count": len(scenarios), "scenarios": scenarios}
 
 
-@router.post("/attack-simulation/run")
+@router.post("/attack-simulation/run", dependencies=[Depends(require_admin_auth)])
 def run_attack_simulation(body: SimulationRunRequest, request: Request):
     _enforce_platform_rate_limit(request)
     engine = AttackSimulationEngine(database=_get_db(request))
     return engine.run(run_id=body.run_id, threat_category=body.threat_category, scenario_ids=body.scenario_ids)
 
 
-@router.post("/experiments/run")
+@router.post("/experiments/run", dependencies=[Depends(require_admin_auth)])
 def run_four_mode_experiment(body: ExperimentRunRequest, request: Request):
     _enforce_platform_rate_limit(request)
     db = _get_db(request)
@@ -195,15 +224,114 @@ def run_four_mode_experiment(body: ExperimentRunRequest, request: Request):
     return {**outcome, "evaluation_id": eval_id, "evaluation": summary}
 
 
-@router.get("/experiments")
+@router.get("/experiments", dependencies=[Depends(require_admin_auth)])
 def list_experiments(request: Request, mode: Optional[str] = Query(None), limit: int = Query(200, ge=1, le=1000)):
     db = _get_db(request)
     rows = db.list_experiments(mode=mode, limit=limit)
     return {"count": len(rows), "experiments": rows}
 
 
-@router.get("/evaluation/summary")
+@router.get("/evaluation/summary", dependencies=[Depends(require_admin_auth)])
 def evaluation_summary(request: Request):
     db = _get_db(request)
     rows = db.list_experiments(limit=1000)
     return EvaluationEngine().summarize(rows)
+
+
+mcp_router = APIRouter()
+
+
+@mcp_router.get("/mcp")
+async def mcp_get_not_allowed():
+    """Explicit 405 per MCP Streamable HTTP spec when SSE GET streaming is not enabled."""
+    return Response(status_code=405, headers={"Allow": "POST, DELETE"})
+
+
+@mcp_router.delete("/mcp")
+async def mcp_delete_session(request: Request):
+    """Terminate an active MCP session."""
+    if not is_origin_allowed(request.headers.get("origin")):
+        return Response(
+            content='{"jsonrpc":"2.0","id":null,"error":{"code":-32000,"message":"Forbidden origin"}}',
+            status_code=403,
+            media_type="application/json",
+        )
+    server = _get_mcp_server(request)
+    sid = request.headers.get("mcp-session-id")
+    if server.terminate_session(sid):
+        return Response(status_code=204)
+    return Response(
+        content='{"jsonrpc":"2.0","id":null,"error":{"code":-32000,"message":"Session not found"}}',
+        status_code=404,
+        media_type="application/json",
+    )
+
+
+@mcp_router.post("/mcp")
+async def mcp_streamable_http(request: Request):
+    """Hardened MCP JSON-RPC 2.0 Streamable HTTP endpoint."""
+    if not is_origin_allowed(request.headers.get("origin")):
+        return Response(
+            content='{"jsonrpc":"2.0","id":null,"error":{"code":-32000,"message":"Forbidden origin"}}',
+            status_code=403,
+            media_type="application/json",
+        )
+    try:
+        _enforce_platform_rate_limit(request)
+    except HTTPException:
+        return Response(
+            content='{"jsonrpc":"2.0","id":null,"error":{"code":-32000,"message":"rate_limit_exceeded"}}',
+            status_code=429,
+            media_type="application/json",
+        )
+    try:
+        payload = await request.json()
+    except Exception:
+        return Response(
+            content='{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error"}}',
+            status_code=400,
+            media_type="application/json",
+        )
+
+    server = _get_mcp_server(request)
+    hub = _get_mcp_hub(request)
+    session_id = request.headers.get("mcp-session-id")
+    proto_ver = request.headers.get("mcp-protocol-version")
+    rid = request.headers.get("x-sentra-request-id")
+
+    method = payload.get("method") if isinstance(payload, dict) else None
+    identity = None
+    # Authenticate ONLY via bearer token bound to server's MCPAuthRegistry.
+    # Never trust a spoofable X-Sentra-Agent-Id header.
+    if method in ("tools/call", "resources/read"):
+        auth_header = request.headers.get("authorization")
+        agent_id, err = server.auth_registry.validate_bearer_token(auth_header)
+        if err or not agent_id:
+            import json as _json
+            return Response(
+                content=_json.dumps({"jsonrpc": "2.0", "id": payload.get("id"), "error": {"code": -32000, "message": err or "unauthorized"}}),
+                status_code=401,
+                media_type="application/json",
+            )
+        try:
+            identity = hub.registry.authenticate(agent_id)
+        except Exception:
+            identity = None
+
+    status_code, body, out_sid = server.handle_jsonrpc(
+        payload,
+        session_id=session_id,
+        identity=identity,
+        request_id=rid,
+        protocol_version_header=proto_ver,
+    )
+    headers = {"Mcp-Session-Id": out_sid} if out_sid else {}
+    if body is None:
+        return Response(status_code=status_code, headers=headers)
+    import json as _json
+    return Response(
+        content=_json.dumps(body, ensure_ascii=False),
+        status_code=status_code,
+        media_type="application/json",
+        headers=headers,
+    )

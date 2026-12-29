@@ -7,11 +7,12 @@ import uvicorn
 from fastapi import FastAPI
 
 from backend.api.routes.health import router as health_router
-from backend.api.routes.platform import router as platform_router
+from backend.api.routes.platform import mcp_router, router as platform_router
 from backend.api.routes.workflows import router as workflow_router
 from backend.config import Settings
 from backend.database.store import SentraDatabase
 from backend.environment.mcp_hub import MCPToolHub
+from backend.environment.mcp_protocol import MCPAuthRegistry, MCPProtocolServer
 from backend.environment.rag import LocalRAGStore
 from backend.environment.services import ControlledExternalEnvironment
 from backend.llm_client import LLMClient
@@ -31,12 +32,6 @@ async def lifespan(app: FastAPI):
 
     client = None
 
-    if getattr(app.state, "graph", None) is None:
-        settings = Settings.from_env()
-        client = LLMClient(settings=settings)
-        app.state.llm_client = client
-        app.state.graph = build_graph(llm_client=client)
-
     if getattr(app.state, "db", None) is None:
         app.state.db = SentraDatabase()
     if getattr(app.state, "env", None) is None:
@@ -47,6 +42,26 @@ async def lifespan(app: FastAPI):
         reg = AgentIdentityRegistry()
         pep = PolicyEnforcementPoint(reg, PolicyDecisionPoint())
         app.state.mcp_hub = MCPToolHub(app.state.env, reg, pep, database=app.state.db)
+    if getattr(app.state, "mcp_auth", None) is None:
+        app.state.mcp_auth = MCPAuthRegistry()
+    if getattr(app.state, "mcp_server", None) is None:
+        app.state.mcp_server = MCPProtocolServer(app.state.mcp_hub, auth_registry=app.state.mcp_auth)
+
+    if getattr(app.state, "graph", None) is None:
+        injected_client = getattr(app.state, "llm_client", None)
+        if injected_client is None:
+            settings = Settings.from_env()
+            client = LLMClient(settings=settings)
+            app.state.llm_client = client
+            active_client = client
+        else:
+            active_client = injected_client
+        # Connect LocalRAGStore and SQLite database to the canonical LangGraph workflow
+        app.state.graph = build_graph(
+            llm_client=active_client,
+            document_store=app.state.rag,
+            database=app.state.db,
+        )
 
     app.state.workflow_lock = asyncio.Lock()
 
@@ -75,9 +90,12 @@ def create_app() -> FastAPI:
     app.state.env = None
     app.state.rag = None
     app.state.mcp_hub = None
+    app.state.mcp_server = None
+    app.state.mcp_auth = None
     app.include_router(health_router)
     app.include_router(workflow_router)
     app.include_router(platform_router)
+    app.include_router(mcp_router)
     return app
 
 

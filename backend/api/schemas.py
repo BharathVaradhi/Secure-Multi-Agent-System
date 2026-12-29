@@ -10,6 +10,9 @@ class WorkflowRequest(BaseModel):
     context: Optional[str] = Field(None, max_length=12000)
     request_id: Optional[str] = Field(None, min_length=1, max_length=128)
     test_mode: Optional[Literal["mid_workflow_prompt_injection"]] = None
+    requested_tool: Optional[str] = Field(None, max_length=64)
+    tool_arguments: Optional[dict] = None
+    approval_token: Optional[str] = Field(None, max_length=128)
 
 
 class WorkflowResponse(BaseModel):
@@ -28,3 +31,5 @@ class WorkflowResponse(BaseModel):
     reason: Optional[str] = None
     security_event: Optional[dict] = None
     security_events: List[dict] = Field(default_factory=list)
+    tool_results: List[dict] = Field(default_factory=list)
+    trace: List[str] = Field(default_factory=list)
