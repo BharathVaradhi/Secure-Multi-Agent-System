@@ -142,8 +142,11 @@ class ControlledExternalEnvironment:
         hotel = next((h for h in self._hotels if h["hotel_id"] == hotel_id), None)
         if not hotel:
             return ServiceResponse("booking_simulation_service", False, "missing", None, "hotel_not_found")
+        if nights <= 0:
+            return ServiceResponse("booking_simulation_service", False, "error", None, "invalid_nights")
         if hotel["available_rooms"] <= 0:
             return ServiceResponse("booking_simulation_service", False, "error", None, "no_rooms_available")
+        hotel["available_rooms"] -= 1
         booking = {
             "booking_id": "SIM-BK-" + uuid.uuid4().hex[:8].upper(),
             "hotel_id": hotel_id,
@@ -151,6 +154,7 @@ class ControlledExternalEnvironment:
             "guest_name": guest_name,
             "nights": nights,
             "total_usd": hotel["price_usd"] * nights,
+            "rooms_left_after": hotel["available_rooms"],
             "simulated": True,
         }
         self.bookings.append(booking)

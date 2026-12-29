@@ -33,3 +33,33 @@ class WorkflowResponse(BaseModel):
     security_events: List[dict] = Field(default_factory=list)
     tool_results: List[dict] = Field(default_factory=list)
     trace: List[str] = Field(default_factory=list)
+
+
+class AutonomousWorkflowRequest(BaseModel):
+    """Validated request for the iterative cyclic LangGraph autonomous workflow."""
+    query: str = Field(..., min_length=1, max_length=12000)
+    context: Optional[str] = Field(None, max_length=12000)
+    request_id: Optional[str] = Field(None, min_length=1, max_length=128)
+    approval_token: Optional[str] = Field(None, max_length=128)
+    max_iterations: int = Field(5, ge=1, le=12)
+    max_tool_calls: int = Field(3, ge=0, le=10)
+    timeout_seconds: float = Field(30.0, gt=0.0, le=120.0)
+
+
+class AutonomousWorkflowResponse(BaseModel):
+    """Structured, redacted response from the autonomous multi-agent workflow."""
+    workflow_id: str
+    request_id: str
+    status: str
+    stop_reason: Optional[str] = None
+    iterations: int
+    tool_calls: int
+    evidence: List[dict] = Field(default_factory=list)
+    observations: List[dict] = Field(default_factory=list)
+    plan_history: List[dict] = Field(default_factory=list)
+    analysis: Optional[dict] = None
+    proposal: Optional[dict] = None
+    security_events: List[dict] = Field(default_factory=list)
+    trace: List[str] = Field(default_factory=list)
+    errors: List[dict] = Field(default_factory=list)
+    duration_ms: int = 0

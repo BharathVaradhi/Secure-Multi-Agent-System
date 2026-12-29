@@ -386,3 +386,61 @@ class MCPProtocolClient:
         text = content[0].get("text", "{}") if content else "{}"
         parsed = json.loads(text)
         return {"is_error": bool(result.get("isError")), "data": parsed}
+
+
+class _LocalResponse:
+    """Minimal HTTP-like response returned by InProcessMCPHttpAdapter."""
+
+    def __init__(self, status_code: int, body: Optional[Dict[str, Any]], headers: Dict[str, str]):
+        self.status_code = status_code
+        self._body = body
+        self.headers = {k.lower(): v for k, v in headers.items()}
+
+    def json(self) -> Dict[str, Any]:
+        return self._body if self._body is not None else {}
+
+
+class InProcessMCPHttpAdapter:
+    """Loopback adapter forwarding MCPProtocolClient calls through the server's auth & header checks.
+
+    Avoids single-worker Uvicorn self-request deadlocks while still enforcing Origin,
+    MCP-Protocol-Version, session lifecycle, and bearer-token authentication.
+    """
+
+    def __init__(self, server: MCPProtocolServer):
+        self._server = server
+
+    def post(self, endpoint: str, json: Optional[Dict[str, Any]] = None, headers: Optional[Dict[str, str]] = None) -> _LocalResponse:
+        hdrs = {k.lower(): v for k, v in (headers or {}).items()}
+        if not is_origin_allowed(hdrs.get("origin")):
+            return _LocalResponse(403, {"jsonrpc": "2.0", "id": None, "error": {"code": ERR_SERVER, "message": "Forbidden origin"}}, {})
+
+        payload = json if isinstance(json, dict) else {}
+        method = payload.get("method")
+        identity = None
+        if method in ("tools/call", "resources/read"):
+            agent_id, err = self._server.auth_registry.validate_bearer_token(hdrs.get("authorization"))
+            if err or not agent_id:
+                return _LocalResponse(401, {"jsonrpc": "2.0", "id": payload.get("id"), "error": {"code": ERR_SERVER, "message": err or "unauthorized"}}, {})
+            try:
+                identity = self._server.hub.registry.authenticate(agent_id)
+            except Exception:
+                identity = None
+
+        status_code, body, out_sid = self._server.handle_jsonrpc(
+            payload,
+            session_id=hdrs.get("mcp-session-id"),
+            identity=identity,
+            request_id=hdrs.get("x-sentra-request-id"),
+            protocol_version_header=hdrs.get("mcp-protocol-version"),
+        )
+        out_hdrs = {"mcp-session-id": out_sid} if out_sid else {}
+        return _LocalResponse(status_code, body, out_hdrs)
+
+    def delete(self, endpoint: str, headers: Optional[Dict[str, str]] = None) -> _LocalResponse:
+        hdrs = {k.lower(): v for k, v in (headers or {}).items()}
+        if not is_origin_allowed(hdrs.get("origin")):
+            return _LocalResponse(403, {"jsonrpc": "2.0", "id": None, "error": {"code": ERR_SERVER, "message": "Forbidden origin"}}, {})
+        if self._server.terminate_session(hdrs.get("mcp-session-id")):
+            return _LocalResponse(204, None, {})
+        return _LocalResponse(404, {"jsonrpc": "2.0", "id": None, "error": {"code": ERR_SERVER, "message": "Session not found"}}, {})

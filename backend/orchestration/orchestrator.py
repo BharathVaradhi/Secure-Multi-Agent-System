@@ -427,6 +427,364 @@ def run_workflow(query: str, context: Optional[str] = None, request_id: Optional
     return final_state
 
 
+def run_autonomous_workflow(
+    query: str,
+    context: Optional[str] = None,
+    request_id: Optional[str] = None,
+    llm_client=None,
+    document_store=None,
+    mcp_client=None,
+    security_registry=None,
+    policy_decision_point=None,
+    database=None,
+    approval_token: Optional[str] = None,
+    max_iterations: int = 5,
+    max_tool_calls: int = 3,
+    timeout_seconds: float = 30.0,
+) -> Dict[str, Any]:
+    """Run a genuine cyclic LangGraph workflow with dynamic planning, RAG, MCP, and bounds.
+
+    Loop: input_validation -> plan -> (retrieve -> mid_workflow_security -> plan |
+          execute_tool -> plan | finalize -> END).
+    Every stage reuses SENTRA's existing agents, gateways, identity registry, PDP/PEP,
+    and SQLite persistence.
+    """
+    from typing import TypedDict as _TypedDict
+    from dataclasses import asdict as _asdict
+    from backend.security.events import SecurityEvent as _SecurityEvent
+    from backend.security.output_guard import OutputGuard as _OutputGuard
+    from backend.security.message_validator import _message_data as _msg_data
+    from backend.security.workflow_memory import WorkflowMemory as _WorkflowMemory
+    import json as _json
+
+    class _AutoState(_TypedDict):
+        request: AgentRequest
+        evidence: list
+        available_tools: list
+        observations: list
+        plan_history: list
+        current_plan: Optional[Dict[str, Any]]
+        iteration: int
+        tool_calls: int
+        status: str
+        stop_reason: Optional[str]
+        analysis: Optional[Any]
+        proposal: Optional[Any]
+        security_events: list
+        trace: list
+        errors: list
+
+    registry = security_registry or AgentIdentityRegistry()
+    pdp = policy_decision_point or PolicyDecisionPoint()
+    pep = PolicyEnforcementPoint(registry, pdp)
+    gateway = CommunicationGateway(registry, pep)
+    input_gateway = InputGateway()
+    memory_gateway = WorkflowMemoryGateway(pep, input_gateway)
+    mid_guard = MidWorkflowSecurityGuard(gateway, pep, input_gateway)
+    output_guard = _OutputGuard()
+
+    identities = {
+        agent_id: registry.authenticate(agent_id)
+        for agent_id in ("retrieval_agent", "analysis_agent", "action_agent")
+    }
+    if llm_client is None:
+        llm_client = LLMClient()
+
+    screened_store = InputSecuredDocumentStore(document_store or DemoCorpusStore(), input_gateway)
+    protected_store = ProtectedDocumentStore(screened_store, pep, identities["retrieval_agent"])
+    retrieval_agent = RetrievalAgent(protected_store)
+    analysis_agent = AnalysisAgent(llm_client)
+    action_agent = ActionAgent(llm_client)
+    memory = _WorkflowMemory()
+    started = time.monotonic()
+
+    rid = request_id or str(uuid.uuid4())
+    req = input_gateway.require_request(query, context, rid)
+    memory_gateway.write_request(identities["retrieval_agent"], req, memory)
+
+    def _record_event(events: list, ev: _SecurityEvent) -> list:
+        d = ev.to_dict()
+        if database is not None:
+            database.record_security_event(d)
+        return list(events) + [d]
+
+    def _record_msg(msg) -> None:
+        if database is not None:
+            size_b = len(_json.dumps(_msg_data(msg), ensure_ascii=False).encode("utf-8"))
+            database.record_message(
+                rid, msg.sender.agent_id, msg.recipient.agent_id,
+                msg.message_type.value, size_b, True, msg.message_id,
+            )
+
+    def discover_tools_node(state: _AutoState):
+        if mcp_client is None:
+            return {"available_tools": [], "trace": list(state["trace"]) + ["mcp_skipped"]}
+        events = list(state["security_events"])
+        try:
+            safe_tools, flagged = mcp_client.list_tools()
+            for ft in flagged:
+                events = _record_event(events, _SecurityEvent(
+                    request_id=rid, threat_category="ASI02",
+                    source_component="MCPServer", destination_component="AnalysisAgent",
+                    detection_mechanism="MCPProtocolClient.description_screen",
+                    security_decision="FILTER", severity="high",
+                    matched_rules=tuple(ft.get("matched_rules", ())),
+                    reason=f"Quarantined MCP tool '{ft.get('name')}' due to suspicious description.",
+                    workflow_continued=True,
+                ))
+            return {
+                "available_tools": safe_tools,
+                "security_events": events,
+                "trace": list(state["trace"]) + ["mcp_tool_discovery"],
+            }
+        except Exception:
+            return {
+                "available_tools": [],
+                "security_events": events,
+                "trace": list(state["trace"]) + ["mcp_discovery_failed"],
+            }
+
+    def plan_node(state: _AutoState):
+        elapsed = time.monotonic() - started
+        if elapsed >= timeout_seconds:
+            return {"status": "stopped", "stop_reason": "workflow_timeout", "current_plan": None,
+                    "trace": list(state["trace"]) + ["timeout"]}
+        if state["iteration"] >= max_iterations:
+            return {"status": "stopped", "stop_reason": "max_iterations_reached", "current_plan": None,
+                    "trace": list(state["trace"]) + ["max_iterations"]}
+        next_iter = state["iteration"] + 1
+        try:
+            mem_req = memory_gateway.read_request(identities["analysis_agent"], rid, memory)
+            plan = analysis_agent.plan_next_step(
+                mem_req, state["evidence"], state["available_tools"],
+                state["observations"], next_iter, max_iterations,
+            )
+        except (ContractError, ProviderCallError, SecurityControlError) as exc:
+            err = AgentError(getattr(exc, "code", "plan_failed"), "plan", str(exc))
+            return {
+                "iteration": next_iter, "status": "failed", "stop_reason": "plan_error",
+                "current_plan": None, "errors": list(state["errors"]) + [err],
+                "trace": list(state["trace"]) + [f"plan_iter_{next_iter}_failed"],
+            }
+        # Security-screen planner text so poisoned context cannot smuggle injections into follow-up queries
+        if plan.retrieval_query and input_gateway.detector.inspect(plan.retrieval_query):
+            events = _record_event(state["security_events"], _SecurityEvent(
+                request_id=rid, threat_category="ASI01",
+                source_component="AnalysisAgent", destination_component="RetrievalAgent",
+                detection_mechanism="InputGateway.plan_screen",
+                security_decision="DENY", severity="high",
+                matched_rules=tuple(input_gateway.detector.inspect(plan.retrieval_query)),
+                reason="Blocked unsafe retrieval query proposed by planner.",
+                workflow_continued=False,
+            ))
+            return {
+                "iteration": next_iter, "status": "blocked", "stop_reason": "plan_injection_blocked",
+                "current_plan": None, "security_events": events,
+                "trace": list(state["trace"]) + [f"plan_iter_{next_iter}_blocked"],
+            }
+        plan_dict = _asdict(plan)
+        plan_dict["iteration"] = next_iter
+        return {
+            "iteration": next_iter,
+            "current_plan": plan_dict,
+            "plan_history": list(state["plan_history"]) + [plan_dict],
+            "trace": list(state["trace"]) + [f"plan_iter_{next_iter}:{plan.next_action}"],
+        }
+
+    def retrieve_node(state: _AutoState):
+        plan = state["current_plan"] or {}
+        sub_query = plan.get("retrieval_query") or state["request"].query
+        sub_req = AgentRequest(rid, sub_query, state["request"].context)
+        try:
+            new_ev = pep.execute(
+                identities["retrieval_agent"],
+                OperationRequest("read_documents", "documents:demo"),
+                lambda: retrieval_agent.retrieve(sub_req),
+            )
+            submitted = pep.execute(
+                identities["retrieval_agent"],
+                OperationRequest("submit_evidence", "workflow:evidence"),
+                lambda: new_ev,
+            )
+            handoff = EvidenceHandoff(state["request"], tuple(submitted))
+            msg = gateway.send(
+                identities["retrieval_agent"], identities["analysis_agent"],
+                rid, MessageType.EVIDENCE_HANDOFF, handoff,
+            )
+            _record_msg(msg)
+            mid_guard.inspect_and_enforce(identities["analysis_agent"], msg, rid)
+            gateway.receive(msg, identities["analysis_agent"], MessageType.EVIDENCE_HANDOFF, rid)
+            existing_ids = {e.evidence_id for e in state["evidence"]}
+            merged = list(state["evidence"]) + [e for e in submitted if e.evidence_id not in existing_ids]
+            return {
+                "evidence": merged,
+                "trace": list(state["trace"]) + [f"retrieve_iter_{state['iteration']}"],
+            }
+        except (SecurityControlError, MidWorkflowBlockError) as exc:
+            code = getattr(exc, "code", "retrieval_blocked")
+            events = _record_event(state["security_events"], _SecurityEvent(
+                request_id=rid, threat_category="LLM01",
+                source_component="RetrievalAgent", destination_component="AnalysisAgent",
+                detection_mechanism="InputSecuredDocumentStore+MidWorkflowGuard",
+                security_decision="DENY", severity="high",
+                matched_rules=(code,),
+                reason="Malicious retrieved evidence blocked during iterative retrieval.",
+                workflow_continued=False,
+            ))
+            return {
+                "status": "blocked", "stop_reason": code, "security_events": events,
+                "trace": list(state["trace"]) + [f"retrieve_iter_{state['iteration']}_blocked"],
+            }
+
+    def execute_tool_node(state: _AutoState):
+        if state["tool_calls"] >= max_tool_calls:
+            return {
+                "status": "stopped", "stop_reason": "max_tool_calls_reached",
+                "trace": list(state["trace"]) + ["max_tool_calls"],
+            }
+        plan = state["current_plan"] or {}
+        tool_name = plan.get("tool_name")
+        arguments = plan.get("arguments") or {}
+        safe_names = {t["name"] for t in state["available_tools"]}
+        if mcp_client is None or tool_name not in safe_names:
+            obs = {"iteration": state["iteration"], "tool": tool_name, "is_error": True,
+                   "data": {"error": "tool_not_available_or_quarantined"}}
+            return {
+                "observations": list(state["observations"]) + [obs],
+                "tool_calls": state["tool_calls"] + 1,
+                "trace": list(state["trace"]) + [f"tool_iter_{state['iteration']}_unavailable"],
+            }
+        try:
+            call_out = mcp_client.call_tool(
+                name=tool_name, arguments=arguments, request_id=rid,
+                approval_token=approval_token,
+            )
+            obs = {"iteration": state["iteration"], "tool": tool_name, **call_out}
+            events = list(state["security_events"])
+            if call_out.get("is_error"):
+                events = _record_event(events, _SecurityEvent(
+                    request_id=rid, threat_category="ASI02",
+                    source_component="ActionAgent", destination_component=f"mcp:{tool_name}",
+                    detection_mechanism="MCPToolHub+ToolGateway",
+                    security_decision="DENY", severity="medium",
+                    matched_rules=(str(call_out.get("data", {}).get("error", "tool_error")),),
+                    reason=f"Tool '{tool_name}' returned error or was denied by policy.",
+                    workflow_continued=True,
+                ))
+            return {
+                "observations": list(state["observations"]) + [obs],
+                "tool_calls": state["tool_calls"] + 1,
+                "security_events": events,
+                "trace": list(state["trace"]) + [f"tool_iter_{state['iteration']}:{tool_name}"],
+            }
+        except Exception:
+            obs = {"iteration": state["iteration"], "tool": tool_name, "is_error": True,
+                   "data": {"error": "tool_invocation_failed"}}
+            return {
+                "observations": list(state["observations"]) + [obs],
+                "tool_calls": state["tool_calls"] + 1,
+                "trace": list(state["trace"]) + [f"tool_iter_{state['iteration']}_error"],
+            }
+
+    def finalize_node(state: _AutoState):
+        if state["status"] in ("blocked", "failed"):
+            return {"trace": list(state["trace"]) + ["finalize_terminated"]}
+        try:
+            mem_req = memory_gateway.read_request(identities["analysis_agent"], rid, memory)
+            analysis = pep.execute(
+                identities["analysis_agent"],
+                OperationRequest("produce_analysis", "workflow:analysis"),
+                lambda: analysis_agent.analyze(mem_req, state["evidence"]),
+            )
+            ana_handoff = AnalysisHandoff(analysis, tuple(e.evidence_id for e in state["evidence"]))
+            msg = gateway.send(
+                identities["analysis_agent"], identities["action_agent"],
+                rid, MessageType.ANALYSIS_HANDOFF, ana_handoff,
+            )
+            _record_msg(msg)
+            received = gateway.receive(msg, identities["action_agent"], MessageType.ANALYSIS_HANDOFF, rid)
+            proposal = pep.execute(
+                identities["action_agent"],
+                OperationRequest("create_action_proposal", "workflow:proposal"),
+                lambda: action_agent.propose_with_evidence_ids(received.analysis, list(received.evidence_ids)),
+            )
+            clean_a, clean_p, out_events = output_guard.sanitize_response_data(rid, analysis, proposal)
+            events = list(state["security_events"])
+            for oe in out_events:
+                events = _record_event(events, oe)
+            final_status = "completed" if state["status"] == "running" else state["status"]
+            return {
+                "analysis": clean_a, "proposal": clean_p,
+                "security_events": events, "status": final_status,
+                "trace": list(state["trace"]) + ["finalize"],
+            }
+        except (ContractError, ProviderCallError, SecurityControlError) as exc:
+            err = AgentError(getattr(exc, "code", "finalize_failed"), "finalize", str(exc))
+            return {
+                "status": "failed", "errors": list(state["errors"]) + [err],
+                "trace": list(state["trace"]) + ["finalize_failed"],
+            }
+
+    def route_after_plan(state: _AutoState):
+        if state["status"] != "running" or state["current_plan"] is None:
+            return "finalize"
+        action = state["current_plan"].get("next_action")
+        if action == "retrieve":
+            return "retrieve"
+        if action == "call_tool":
+            return "execute_tool"
+        return "finalize"
+
+    def route_after_step(state: _AutoState):
+        if state["status"] != "running":
+            return "finalize"
+        return "plan"
+
+    graph = StateGraph(_AutoState)
+    graph.add_node("discover_tools", discover_tools_node)
+    graph.add_node("plan", plan_node)
+    graph.add_node("retrieve", retrieve_node)
+    graph.add_node("execute_tool", execute_tool_node)
+    graph.add_node("finalize", finalize_node)
+
+    graph.add_edge(START, "discover_tools")
+    graph.add_edge("discover_tools", "plan")
+    graph.add_conditional_edges("plan", route_after_plan, {
+        "retrieve": "retrieve", "execute_tool": "execute_tool", "finalize": "finalize",
+    })
+    graph.add_conditional_edges("retrieve", route_after_step, {"plan": "plan", "finalize": "finalize"})
+    graph.add_conditional_edges("execute_tool", route_after_step, {"plan": "plan", "finalize": "finalize"})
+    graph.add_edge("finalize", END)
+
+    compiled = graph.compile()
+    init = _AutoState(
+        request=req, evidence=[], available_tools=[], observations=[],
+        plan_history=[], current_plan=None, iteration=0, tool_calls=0,
+        status="running", stop_reason=None, analysis=None, proposal=None,
+        security_events=[], trace=["input_validation"], errors=[],
+    )
+    final = compiled.invoke(init)
+    duration_ms = max(0, int((time.monotonic() - started) * 1000))
+    if database is not None:
+        database.record_workflow(rid, "autonomous_langgraph", final["status"], query, duration_ms, max(1, len(query.split()) * 2))
+    return {
+        "request_id": rid,
+        "status": final["status"],
+        "stop_reason": final["stop_reason"],
+        "iterations": final["iteration"],
+        "tool_calls": final["tool_calls"],
+        "evidence": [_asdict(e) for e in final["evidence"]],
+        "observations": final["observations"],
+        "plan_history": final["plan_history"],
+        "analysis": final["analysis"],
+        "proposal": final["proposal"],
+        "security_events": final["security_events"],
+        "trace": final["trace"],
+        "errors": [_asdict(e) for e in final["errors"]],
+        "duration_ms": duration_ms,
+    }
+
+
 if __name__ == "__main__":
     from backend.logging_config import configure_logging
 

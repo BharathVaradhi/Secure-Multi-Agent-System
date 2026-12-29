@@ -9,8 +9,13 @@ from typing import Optional
 from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
 
 from backend.agents.retrieval_agent import DemoCorpusStore
-from backend.api.schemas import WorkflowRequest, WorkflowResponse
-from backend.orchestration.orchestrator import build_graph, run_workflow
+from backend.api.schemas import (
+    AutonomousWorkflowRequest,
+    AutonomousWorkflowResponse,
+    WorkflowRequest,
+    WorkflowResponse,
+)
+from backend.orchestration.orchestrator import build_graph, run_autonomous_workflow, run_workflow
 from backend.security.document_processor import DocumentProcessor
 from backend.security.output_guard import OutputGuard
 from backend.security.rate_limiter import RequestRateLimiter
@@ -197,3 +202,59 @@ async def create_document_workflow(
         raise HTTPException(status_code=502, detail={"code": code, "message": "Workflow could not be completed."}) from None
 
     return _build_workflow_response(result, extra_events=[ingestion.security_event])
+
+
+@router.post("/workflows/autonomous", response_model=AutonomousWorkflowResponse)
+async def create_autonomous_workflow(body: AutonomousWorkflowRequest, request: Request):
+    """Run the cyclic autonomous LangGraph workflow with bounded planning, RAG, MCP, and SQLite."""
+    _enforce_rate_limit(request)
+    rid = body.request_id or str(uuid.uuid4())
+    llm_client = getattr(request.app.state, "llm_client", None)
+    rag_store = getattr(request.app.state, "rag", None)
+    db = getattr(request.app.state, "db", None)
+    mcp_hub = getattr(request.app.state, "mcp_hub", None)
+    mcp_client = getattr(request.app.state, "mcp_client", None)
+    security_registry = getattr(mcp_hub, "registry", None) if mcp_hub is not None else None
+    pdp = getattr(getattr(mcp_hub, "pep", None), "_pdp", None) if mcp_hub is not None else None
+
+    try:
+        async with request.app.state.workflow_lock:
+            result = await asyncio.to_thread(
+                run_autonomous_workflow,
+                body.query,
+                body.context,
+                rid,
+                llm_client,
+                rag_store,
+                mcp_client,
+                security_registry,
+                pdp,
+                db,
+                body.approval_token,
+                body.max_iterations,
+                body.max_tool_calls,
+                body.timeout_seconds,
+            )
+    except Exception as exc:
+        code = getattr(exc, "code", "workflow_failure")
+        if code in {"input_rejected", "input_flagged"}:
+            raise HTTPException(status_code=422, detail={"code": code, "message": "Input was rejected."}) from None
+        raise HTTPException(status_code=502, detail={"code": code, "message": "Autonomous workflow could not be completed."}) from None
+
+    return AutonomousWorkflowResponse(
+        workflow_id=rid,
+        request_id=result["request_id"],
+        status=result["status"],
+        stop_reason=result.get("stop_reason"),
+        iterations=result.get("iterations", 0),
+        tool_calls=result.get("tool_calls", 0),
+        evidence=result.get("evidence", []),
+        observations=result.get("observations", []),
+        plan_history=result.get("plan_history", []),
+        analysis=result.get("analysis"),
+        proposal=result.get("proposal"),
+        security_events=result.get("security_events", []),
+        trace=result.get("trace", []),
+        errors=result.get("errors", []),
+        duration_ms=result.get("duration_ms", 0),
+    )
