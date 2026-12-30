@@ -41,14 +41,26 @@ class DemoCorpusStore:
 
 
 class RetrievalAgent:
-    """Find relevant evidence using the injected document store."""
+    """Find relevant evidence using the internal document store and optional web search."""
 
-    def __init__(self, store: DocumentStore):
-        """Keep the configured document-store interface."""
+    def __init__(self, store: DocumentStore, web_search_provider=None):
+        """Keep the configured document-store and optional web-search interfaces."""
         self.store = store
+        self.web_search_provider = web_search_provider
 
     def retrieve(self, request: AgentRequest) -> List[RetrievedEvidence]:
-        """Search for documents using a validated agent request."""
+        """Search internal documents using a validated agent request."""
         if not isinstance(request, AgentRequest):
             raise TypeError("RetrievalAgent requires a validated AgentRequest.")
         return self.store.search(request.query)
+
+    def retrieve_external(self, query: str, max_results: int = 3) -> List[RetrievedEvidence]:
+        """Query the optional external web-search provider and return untrusted evidence."""
+        if self.web_search_provider is None:
+            return []
+        hits = self.web_search_provider.search(query, max_results=max_results)
+        results: List[RetrievedEvidence] = []
+        for idx, hit in enumerate(hits, 1):
+            if hasattr(hit, "to_evidence"):
+                results.append(hit.to_evidence(f"web-{idx}"))
+        return results

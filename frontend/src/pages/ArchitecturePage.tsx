@@ -207,7 +207,7 @@ export function ArchitecturePage() {
           </span>
         ))}
         <span className="ml-auto font-mono text-[10px] text-text-muted">
-          Drag nodes or zoom to explore · Tool Gateway is implemented but not wired to the graph
+          Drag nodes or zoom to explore · All simulated tools are gated by ToolGateway &amp; MCP
         </span>
       </div>
 

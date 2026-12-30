@@ -8,6 +8,8 @@ from backend.schemas import AnalysisResult, AgentRequest, ContractError, Retriev
 
 
 ALLOWED_PLAN_ACTIONS = frozenset({"retrieve", "call_tool", "finish"})
+ALLOWED_RETRIEVAL_SOURCES = frozenset({"internal", "external", "both"})
+MAX_PLANNER_EVIDENCE_CHARS = 1200
 
 
 @dataclass(frozen=True)
@@ -17,6 +19,7 @@ class AgentPlan:
     next_action: str  # "retrieve" | "call_tool" | "finish"
     rationale: str
     retrieval_query: Optional[str] = None
+    retrieval_source: str = "internal"  # "internal" | "external" | "both"
     tool_name: Optional[str] = None
     arguments: Optional[Dict[str, Any]] = None
 
@@ -31,6 +34,11 @@ class AgentPlan:
         if not isinstance(rationale, str) or not rationale.strip() or len(rationale) > 2000:
             raise ContractError("unsupported_value", "plan.rationale")
         retrieval_query = value.get("retrieval_query")
+        retrieval_source = value.get("retrieval_source", "internal")
+        if retrieval_source is None:
+            retrieval_source = "internal"
+        if not isinstance(retrieval_source, str) or retrieval_source not in ALLOWED_RETRIEVAL_SOURCES:
+            raise ContractError("unsupported_value", "plan.retrieval_source")
         tool_name = value.get("tool_name")
         arguments = value.get("arguments")
         if next_action == "retrieve" and (not isinstance(retrieval_query, str) or not retrieval_query.strip()):
@@ -43,6 +51,7 @@ class AgentPlan:
             next_action=next_action,
             rationale=rationale.strip(),
             retrieval_query=retrieval_query.strip() if isinstance(retrieval_query, str) else None,
+            retrieval_source=retrieval_source,
             tool_name=tool_name.strip() if isinstance(tool_name, str) else None,
             arguments=dict(arguments) if isinstance(arguments, dict) else None,
         )
@@ -56,6 +65,7 @@ Return ONLY JSON with keys:
 - next_action: one of "retrieve", "call_tool", "finish"
 - rationale: concise explanation
 - retrieval_query: string when next_action is "retrieve", else null
+- retrieval_source: optional "internal", "external", or "both" (default "internal")
 - tool_name: string from available tools when next_action is "call_tool", else null
 - arguments: object matching the tool schema when next_action is "call_tool", else null"""
 
@@ -65,6 +75,7 @@ PLANNING_RESPONSE_SCHEMA = {
         "next_action": {"type": "STRING", "enum": ["retrieve", "call_tool", "finish"]},
         "rationale": {"type": "STRING"},
         "retrieval_query": {"type": "STRING"},
+        "retrieval_source": {"type": "STRING", "enum": ["internal", "external", "both"]},
         "tool_name": {"type": "STRING"},
         "arguments": {"type": "OBJECT"},
     },
@@ -145,11 +156,21 @@ class AnalysisAgent:
         """Choose the next validated action (retrieve, call_tool, or finish)."""
         if not isinstance(request, AgentRequest):
             raise TypeError("AnalysisAgent requires a validated AgentRequest.")
+        evidence_items = [
+            {
+                "evidence_id": e.evidence_id,
+                "source": e.source,
+                "trust": "untrusted data",
+                "text": e.text[:MAX_PLANNER_EVIDENCE_CHARS],
+            }
+            for e in evidence
+        ]
         payload = {
             "iteration": iteration,
             "max_iterations": max_iterations,
             "query": request.query,
             "evidence_ids": [e.evidence_id for e in evidence],
+            "evidence": evidence_items,
             "available_tools": [
                 {"name": t.get("name"), "description": t.get("description"), "inputSchema": t.get("inputSchema")}
                 for t in available_tools

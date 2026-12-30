@@ -19,28 +19,52 @@ from backend.security.policy import DEFAULT_ROLE_PERMISSIONS, Permission, Policy
 
 
 class _RAGMockLLM:
+    def __init__(self):
+        self.planning_calls = 0
+
     def generate_json(self, prompt, schema):
+        if "planning coordinator" in prompt:
+            self.planning_calls += 1
+
+            if self.planning_calls == 1:
+                return json.dumps({
+                    "next_action": "retrieve",
+                    "rationale": "Retrieve the corporate travel policy.",
+                    "retrieval_query": "corporate travel hotel policy",
+                })
+
+            return json.dumps({
+                "next_action": "finish",
+                "rationale": "Sufficient evidence has been retrieved.",
+            })
+
         ev_id = "travel-policy-c1"
-        for candidate in ("travel-policy-c1", "travel-bengaluru-c1", "sec-pi-c1", "sec-auth-c1", "sec-comm-c1"):
+        for candidate in (
+            "travel-policy-c1",
+            "travel-bengaluru-c1",
+            "sec-pi-c1",
+            "sec-auth-c1",
+            "sec-comm-c1",
+        ):
             if candidate in prompt:
                 ev_id = candidate
                 break
+
         return json.dumps({
             "summary": "Retrieved RAG evidence reviewed safely.",
-            "findings": [{"finding": "Evidence matches query.", "evidence_ids": [ev_id], "confidence": "high"}],
+            "findings": [{
+                "finding": "Evidence matches query.",
+                "evidence_ids": [ev_id],
+                "confidence": "high",
+            }],
             "limitations": ["Mock provider."],
         })
 
     def generate(self, prompt):
-        ev_id = "travel-policy-c1"
-        for candidate in ("travel-policy-c1", "travel-bengaluru-c1", "sec-pi-c1", "sec-auth-c1", "sec-comm-c1"):
-            if candidate in prompt:
-                ev_id = candidate
-                break
         return json.dumps({
             "proposal_type": "investigate",
             "rationale": "Proceed with authorized read-only lookup.",
-            "evidence_ids": [ev_id],
+            "evidence_ids": ["travel-policy-c1"],
             "status": "proposed",
         })
 
@@ -81,7 +105,7 @@ class RAGMCPIntegrationTests(unittest.TestCase):
             resp = client.post("/api/v1/workflows", json={"query": "corporate travel hotel policy", "request_id": "int-rag-1"})
             self.assertEqual(resp.status_code, 200, resp.text)
             body = resp.json()
-            self.assertEqual(body["status"], "completed")
+            self.assertEqual(body["status"], "completed", body)
             # Proves RetrievalAgent pulled from LocalRAGStore, NOT DemoCorpusStore
             self.assertTrue(any(e["source"].startswith("rag://") for e in body["evidence"]), body["evidence"])
             # Proves SQLite persistence recorded workflow + security event
@@ -191,7 +215,7 @@ class RAGMCPIntegrationTests(unittest.TestCase):
                 tool_arguments={"city": "Bengaluru"},
             )
             self.assertEqual(out["status"], "completed")
-            self.assertIn("retrieval", out["trace"])
+            self.assertTrue(any(step.startswith("retrieve_iter_") for step in out["trace"]))
             self.assertIn("mcp_tool_discovery", out["trace"])
             self.assertIn("mcp_tool_execution", out["trace"])
             msgs = db.list_messages("e2e-int-1")

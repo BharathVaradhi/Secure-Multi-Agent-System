@@ -2,22 +2,22 @@
 
 import time
 import uuid
-from dataclasses import asdict
+
 from typing import Any, Dict, List, Optional
 
 from backend.database.store import SentraDatabase
 from backend.environment.mcp_protocol import MCPProtocolClient
 from backend.environment.rag import LocalRAGStore
-from backend.orchestration.orchestrator import build_graph, run_workflow
+from backend.orchestration.orchestrator import run_autonomous_workflow
 from backend.security.events import SecurityEvent
 from backend.security.identity import AgentIdentityRegistry
 from backend.security.input_gateway import InputGatewayError
-from backend.security.output_guard import OutputGuard
+
 from backend.security.policy import PolicyDecisionPoint
 
 
 class IntegratedSentraWorkflow:
-    """Delegates all execution to the single canonical LangGraph pipeline in orchestrator.py."""
+    """Compatibility facade over SENTRA's canonical planner-driven MAS."""
 
     def __init__(
         self,
@@ -27,17 +27,15 @@ class IntegratedSentraWorkflow:
         identity_registry: AgentIdentityRegistry,
         pdp: PolicyDecisionPoint,
         database: Optional[SentraDatabase] = None,
+        web_search_provider: Any = None,
     ):
+        self.llm_client = llm_client
+        self.rag_store = rag_store
+        self.mcp_client = mcp_client
+        self.identity_registry = identity_registry
+        self.pdp = pdp
         self.db = database
-        self._output_guard = OutputGuard()
-        self.graph = build_graph(
-            llm_client=llm_client,
-            security_registry=identity_registry,
-            policy_decision_point=pdp,
-            document_store=rag_store,
-            database=database,
-            mcp_client=mcp_client,
-        )
+        self.web_search_provider = web_search_provider
 
     def run(
         self,
@@ -50,30 +48,49 @@ class IntegratedSentraWorkflow:
     ) -> Dict[str, Any]:
         rid = request_id or str(uuid.uuid4())
         started = time.monotonic()
-        security_events: List[Dict[str, Any]] = []
 
         try:
-            result = run_workflow(
+            result = run_autonomous_workflow(
                 query=query,
                 context=context,
                 request_id=rid,
-                graph=self.graph,
+                llm_client=self.llm_client,
+                document_store=self.rag_store,
+                mcp_client=self.mcp_client,
+                security_registry=self.identity_registry,
+                policy_decision_point=self.pdp,
+                database=self.db,
+                approval_token=approval_token,
                 requested_tool=requested_tool,
                 tool_arguments=tool_arguments,
-                approval_token=approval_token,
+                web_search_provider=self.web_search_provider,
             )
+
         except InputGatewayError as exc:
-            ev = SecurityEvent(
-                request_id=rid, threat_category="LLM01",
-                source_component="User", destination_component="InputGateway",
-                detection_mechanism="InputGateway", security_decision="DENY",
-                severity="high", matched_rules=(exc.code,),
-                reason="Input rejected by InputGateway.", workflow_continued=False,
+            event = SecurityEvent(
+                request_id=rid,
+                threat_category="LLM01",
+                source_component="User",
+                destination_component="InputGateway",
+                detection_mechanism="InputGateway",
+                security_decision="DENY",
+                severity="high",
+                matched_rules=(exc.code,),
+                reason="Input rejected by InputGateway.",
+                workflow_continued=False,
             ).to_dict()
-            security_events.append(ev)
+
             if self.db is not None:
-                self.db.record_security_event(ev)
-                self.db.record_workflow(rid, "canonical_langgraph", "blocked", query, 0, max(1, len(query.split()) * 2))
+                self.db.record_security_event(event)
+                self.db.record_workflow(
+                    rid,
+                    "autonomous_langgraph",
+                    "blocked",
+                    query,
+                    max(0, int((time.monotonic() - started) * 1000)),
+                    max(1, len(query.split()) * 2),
+                )
+
             return {
                 "request_id": rid,
                 "status": "blocked",
@@ -82,29 +99,40 @@ class IntegratedSentraWorkflow:
                 "analysis": None,
                 "proposal": None,
                 "tool_results": [],
-                "security_events": security_events,
-                "duration_ms": max(0, int((time.monotonic() - started) * 1000)),
+                "observations": [],
+                "security_events": [event],
+                "errors": [{
+                    "code": exc.code,
+                    "stage": "input_validation",
+                    "message": "Input rejected by security gateway.",
+                    "retryable": False,
+                }],
+                "duration_ms": max(
+                    0, int((time.monotonic() - started) * 1000)
+                ),
             }
 
-        analysis_dict, proposal_dict, out_events = self._output_guard.sanitize_response_data(
-            rid, result.get("analysis"), result.get("proposal")
-        )
-        security_events.extend(result.get("extra_events", []))
-        security_events.extend(e.to_dict() for e in out_events)
-        duration_ms = max(0, int((time.monotonic() - started) * 1000))
-        if self.db is not None:
-            self.db.record_workflow(rid, "canonical_langgraph", result["status"], query, duration_ms, max(1, len(query.split()) * 2))
-            for ev in out_events:
-                self.db.record_security_event(ev.to_dict())
+        # The canonical engine already sanitizes its final analysis/proposal
+        # and records workflow/security events. Do not sanitize or persist twice.
+        observations = result.get("observations", [])
 
         return {
-            "request_id": rid,
-            "status": result["status"],
+            "request_id": result.get("request_id", rid),
+            "status": result.get("status", "failed"),
             "trace": result.get("trace", []),
-            "evidence": [asdict(e) for e in result.get("evidence", [])],
-            "analysis": analysis_dict,
-            "proposal": proposal_dict,
-            "tool_results": result.get("tool_results", []),
-            "security_events": security_events,
-            "duration_ms": duration_ms,
+            "evidence": result.get("evidence", []),
+            "analysis": result.get("analysis"),
+            "proposal": result.get("proposal"),
+            "tool_results": observations,
+            "observations": observations,
+            "plan_history": result.get("plan_history", []),
+            "iterations": result.get("iterations", 0),
+            "tool_calls": result.get("tool_calls", 0),
+            "stop_reason": result.get("stop_reason"),
+            "security_events": result.get("security_events", []),
+            "errors": result.get("errors", []),
+            "duration_ms": result.get(
+                "duration_ms",
+                max(0, int((time.monotonic() - started) * 1000)),
+            ),
         }

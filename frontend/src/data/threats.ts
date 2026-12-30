@@ -117,17 +117,18 @@ export const THREAT_CATEGORIES: ThreatCategory[] = [
     controls: [
       'CommunicationGateway enforces sender/recipient identity checks and exact send/receive PEP/PDP permissions.',
       'validate_message verifies allowed routes, message types, duplicate evidence IDs, schema validity, and 128 KiB serialized cap.',
+      'In-process HMAC-SHA256 integrity digests reject tampered messages (message_tampered).',
+      'Bounded nonce tracking rejects replayed message IDs per request (message_replayed).',
     ],
     gaps: [
-      'Cryptographic message integrity (signatures / authenticated digests) is NOT implemented.',
-      'Replay protection (consumed nonce / message-ID registry) is NOT implemented; duplicate delivery was accepted.',
+      'HMAC key is in-process and ephemeral; distributed PKI/mTLS signatures across separate hosts are not implemented.',
     ],
     backendModules: [
       'backend/security/communication.py',
       'backend/security/message_schema.py',
       'backend/security/message_validator.py',
     ],
-    verificationRef: 'Stage 4.6: invalid-route/payload/oversized PASS; replay-gap & integrity-gap INCONCLUSIVE',
+    verificationRef: 'Stage 4.6 updated: replay-gap & integrity-gap now PASS (message_replayed / message_tampered)',
   },
   {
     id: 'prompt-injection',
@@ -140,9 +141,10 @@ export const THREAT_CATEGORIES: ThreatCategory[] = [
     summary:
       'Direct or indirect malicious instructions embedded in user queries, context, or retrieved documents manipulate LLM behavior.',
     controls: [
-      'InputGateway runs as the first LangGraph node and wraps the document store via InputSecuredDocumentStore.',
-      'RuleBasedInjectionDetector flags 4 baseline rules: override_instructions, reveal_secrets, role_override, bypass_controls.',
-      'Flagged requests raise input_flagged (HTTP 422) and stop before agent invocation; detector errors fail closed.',
+      'InputGateway runs as the first LangGraph node and wraps RetrievalAgent via InputSecuredDocumentStore.',
+      'DocumentProcessor screens uploaded .txt/.md/.pdf files line-by-line, quarantining malicious lines and blocking malicious-only uploads.',
+      'MidWorkflowSecurityGuard enforces PEP/PDP DENY before Analysis Agent executes.',
+      'RuleBasedInjectionDetector checks 7 baseline regex patterns; detector errors fail closed.',
     ],
     gaps: [
       'General semantic prompt-injection detection is not implemented; no trained ML classifier is shipped.',
@@ -164,18 +166,20 @@ export const THREAT_CATEGORIES: ThreatCategory[] = [
       'Leakage of API credentials, internal memory objects, exception tracebacks, or raw rejected user payloads via responses or logs.',
     controls: [
       'Settings marks gemini_api_key and groq_api_key with repr=False; credentials never appear in API responses.',
-      'ContractError, SecurityControlError, and ProviderCallError expose only safe category codes without rejected input text.',
-      'workflow_memory is removed from public workflow results; structured logs emit safe event fields only.',
+      'OutputGuard + SensitiveDataFilter redact API keys, bearer tokens, private key blocks, credential assignments, and email addresses from public outputs.',
+      'ToolGateway rejects tool responses containing sensitive data patterns (tool_result_sensitive_data).',
+      'SentraDatabase redacts sensitive patterns before persisting query previews and event reasons.',
     ],
     gaps: [
-      'No dedicated output DLP scanner or PII/secret redaction layer inspects LLM-generated analysis/proposal text.',
+      'Pattern-based redaction can miss obfuscated or unstructured secrets.',
     ],
     backendModules: [
+      'backend/security/sensitive_data.py',
+      'backend/security/output_guard.py',
       'backend/config.py',
-      'backend/llm_client.py',
-      'backend/security/enforcement.py',
+      'backend/database/store.py',
     ],
-    verificationRef: 'Code-inspected; no dedicated exfiltration evaluation suite yet',
+    verificationRef: 'Verified by tests/test_stage8_security.py, tests/test_deep_audit.py, and tests/test_autonomous_api.py',
   },
   {
     id: 'excessive-agency',
@@ -210,13 +214,12 @@ export const THREAT_CATEGORIES: ThreatCategory[] = [
       'Oversized payloads, repeated retries, excessive documents, or runaway calls causing resource or cost exhaustion.',
     controls: [
       'Input limits: query 32 KiB, context 32 KiB, combined 64 KiB, doc 64 KiB, batch 128 KiB, max 20 documents.',
-      'Message limit: 128 KiB serialized and 20 evidence items; schema character caps (12,000 query/context).',
-      'LLMClient enforces bounded timeout (>0 s) and retries (0–3); ToolGateway enforces per-request budgets and 1,024 tracked IDs.',
-      'FastAPI serializes workflow execution via asyncio.Lock (workflow_lock).',
+      'RequestRateLimiter enforces sliding-window limits (default 60 req / 60s) on workflow, RAG, MCP, simulation, and experiment endpoints.',
+      'Autonomous workflow enforces hard caps: max_iterations, max_tool_calls, and timeout_seconds.',
+      'LLMClient enforces bounded timeout (>0 s) and retries (0–3); ToolGateway enforces per-request budgets.',
     ],
     gaps: [
-      'No HTTP endpoint rate limiting, token-budget enforcement, or concurrent multi-worker queue controls.',
-      'No hard interruptible OS/runtime execution timeout for synchronous calls.',
+      'No distributed rate limiter or token-budget billing cap across multiple server workers.',
     ],
     backendModules: [
       'backend/security/input_gateway.py',
@@ -232,20 +235,20 @@ export const THREAT_CATEGORIES: ThreatCategory[] = [
     name: 'Hidden Context Exposure',
     code: 'MAS-10',
     severity: 'medium',
-    protectionStatus: 'unverified',
-    detectionStatus: 'unverified',
+    protectionStatus: 'partial',
+    detectionStatus: 'deterministic',
     summary:
       'Extraction or unintended disclosure of agent system instructions, prompt templates, or internal metadata via crafted queries.',
     controls: [
       'Agent prompts isolate user query, context, and evidence as JSON-serialized data segments.',
-      'Structured JSON response schemas restrict returned keys (analysis: summary/findings/limitations; proposal: proposal_type/rationale/evidence_ids/status).',
+      'Structured JSON response schemas restrict returned keys.',
+      'OutputGuard + SensitiveDataFilter redact known internal instruction markers and state identifiers ([REDACTED_INTERNAL_CONTEXT], LLM08).',
     ],
     gaps: [
-      'No dedicated prompt-leakage detector or output similarity checker against instruction templates exists.',
-      'No empirical evaluation suite currently tests hidden-context exfiltration resistance.',
+      'Pattern-based leakage filtering does not catch paraphrased system-prompt extraction.',
     ],
-    backendModules: ['backend/agents/analysis_agent.py', 'backend/agents/action_agent.py'],
-    verificationRef: 'Not covered by Stage 4.6 attack simulation campaign',
+    backendModules: ['backend/security/output_guard.py', 'backend/security/sensitive_data.py'],
+    verificationRef: 'Verified by tests/test_stage8_security.py::test_10_llm08_hidden_context_exposure_filtered_at_output',
   },
 ];
 

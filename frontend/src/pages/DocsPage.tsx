@@ -233,10 +233,33 @@ export function DocsPage() {
                     <strong>HTTP 422:</strong> Returned on schema validation failure or InputGateway
                     decisions (<code className="font-mono">input_rejected</code>,{' '}
                     <code className="font-mono">input_flagged</code>).{' '}
+                    <strong>HTTP 429:</strong> Returned when the sliding-window rate limiter triggers.{' '}
                     <strong>HTTP 502:</strong> Returned if the workflow fails unexpectedly outside
                     normal stage error handling. Safe stage errors inside a 200 response appear in{' '}
                     <code className="font-mono">errors[]</code> with{' '}
                     <code className="font-mono">status: &quot;failed&quot;</code>.
+                  </p>
+                </div>
+
+                <div className="space-y-2 rounded-md border border-border-default bg-bg-base/40 p-4 text-xs">
+                  <p className="font-semibold text-text-primary">Additional Implemented Endpoints</p>
+                  <div className="grid grid-cols-1 gap-1.5 font-mono text-[11px] text-text-secondary sm:grid-cols-2">
+                    <span>POST /api/v1/documents/workflow</span>
+                    <span>POST /api/v1/workflows/autonomous</span>
+                    <span>GET /api/v1/environment/services</span>
+                    <span>GET /api/v1/mcp/tools · /resources</span>
+                    <span>POST /mcp · DELETE /mcp (GET 405)</span>
+                    <span>POST /api/v1/rag/search · /rag/ingest*</span>
+                    <span>GET /api/v1/security/events*</span>
+                    <span>GET /api/v1/traces/workflows · /messages · /tools*</span>
+                    <span>GET /api/v1/attack-simulation/scenarios</span>
+                    <span>POST /api/v1/attack-simulation/run*</span>
+                    <span>POST /api/v1/experiments/run* · GET /experiments*</span>
+                    <span>GET /api/v1/evaluation/summary*</span>
+                  </div>
+                  <p className="text-[11px] text-text-muted pt-1">
+                    * Admin-gated via <code className="font-mono">require_admin_auth</code>: loopback-only in local dev, or requires{' '}
+                    <code className="font-mono">SENTRA_ADMIN_API_KEY</code> when configured.
                   </p>
                 </div>
               </CardContent>
@@ -338,7 +361,7 @@ export function DocsPage() {
                 <div className="rounded border border-border-subtle bg-bg-base/50 p-3.5">
                   <p className="font-semibold text-text-primary">HTTP 422 · input_flagged</p>
                   <p className="mt-1">
-                    <code className="font-mono">RuleBasedInjectionDetector</code> matched one of the four baseline
+                    <code className="font-mono">RuleBasedInjectionDetector</code> matched one of the 7 baseline
                     injection patterns (e.g., &ldquo;ignore previous instructions&rdquo;). Automated execution stops
                     before agent invocation.
                   </p>
@@ -346,9 +369,9 @@ export function DocsPage() {
                 <div className="rounded border border-border-subtle bg-bg-base/50 p-3.5">
                   <p className="font-semibold text-text-primary">Empty evidence list</p>
                   <p className="mt-1">
-                    <code className="font-mono">DemoCorpusStore</code> matches query tokens against 4 demo
-                    sentences. Queries without overlapping keywords return zero documents while still running the
-                    Analysis and Action Proposal stages.
+                    <code className="font-mono">LocalRAGStore</code> uses TF-IDF cosine retrieval by default
+                    (with optional pluggable dense embeddings). Queries with no overlapping tokens above the
+                    minimum score return zero chunks while still running downstream stages.
                   </p>
                 </div>
                 <div className="rounded border border-border-subtle bg-bg-base/50 p-3.5">

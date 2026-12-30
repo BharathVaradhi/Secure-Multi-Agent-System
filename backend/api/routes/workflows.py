@@ -15,7 +15,7 @@ from backend.api.schemas import (
     WorkflowRequest,
     WorkflowResponse,
 )
-from backend.orchestration.orchestrator import build_graph, run_autonomous_workflow, run_workflow
+from backend.orchestration.orchestrator import  run_autonomous_workflow, run_workflow
 from backend.security.document_processor import DocumentProcessor
 from backend.security.output_guard import OutputGuard
 from backend.security.rate_limiter import RequestRateLimiter
@@ -104,33 +104,133 @@ def _build_workflow_response(result: dict, extra_events: Optional[list] = None, 
         trace=result.get("trace", []),
     )
 
+def _build_autonomous_compat_response(result: dict) -> WorkflowResponse:
+    """Adapt canonical MAS results to the existing workflow API response."""
+    return WorkflowResponse(
+        request_id=result["request_id"],
+        status=result["status"],
+        evidence=result.get("evidence", []),
+        analysis=result.get("analysis"),
+        proposal=result.get("proposal"),
+        errors=result.get("errors", []),
+        security_events=result.get("security_events", []),
+        tool_results=result.get("observations", []),
+        trace=result.get("trace", []),
+    )
 
 @router.post("/workflows", response_model=WorkflowResponse)
 async def create_workflow(body: WorkflowRequest, request: Request):
-    """Run one isolated workflow and return its structured result."""
+    """Execute normal workflow requests through the canonical planner-driven MAS."""
     _enforce_rate_limit(request)
+
+    state = request.app.state
     request_id = body.request_id or str(uuid.uuid4())
+
+    mcp_hub = getattr(state, "mcp_hub", None)
+    hub_pep = getattr(mcp_hub, "pep", None)
+
     try:
-        async with request.app.state.workflow_lock:
+        async with state.workflow_lock:
+
+            # Preserve the explicitly requested security test fixture.
+            # This is a test-only compatibility path, not normal execution.
+            if body.test_mode is not None:
+                # Lazily construct the legacy graph only when explicitly requested.
+                legacy_graph = getattr(state, "graph", None)
+
+                if legacy_graph is None:
+                    legacy_graph = build_graph(
+                        llm_client=getattr(state, "llm_client", None),
+                        document_store=getattr(state, "rag", None),
+                        database=getattr(state, "db", None),
+                    )
+                    state.graph = legacy_graph
+
+                result = await asyncio.to_thread(
+                    run_workflow,
+                    body.query,
+                    body.context,
+                    request_id,
+                    legacy_graph,
+                    None,
+                    body.test_mode,
+                    body.requested_tool,
+                    body.tool_arguments,
+                    body.approval_token,
+                )
+                return _build_workflow_response(
+                    result,
+                    db=getattr(state, "db", None),
+                    query=body.query,
+                )
+
+                # Backward compatibility for tests that inject a
+            # deterministic legacy graph without a shared LLM client.
+            injected_graph = getattr(state, "graph", None)
+            shared_llm = getattr(state, "llm_client", None)
+
+            if injected_graph is not None and shared_llm is None:
+                result = await asyncio.to_thread(
+                    run_workflow,
+                    body.query,
+                    body.context,
+                    request_id,
+                    injected_graph,
+                    None,
+                    None,
+                    body.requested_tool,
+                    body.tool_arguments,
+                    body.approval_token,
+                )
+                return _build_workflow_response(
+                    result,
+                    db=getattr(state, "db", None),
+                    query=body.query,
+                )
+            # All normal requests use the canonical planner-driven MAS.
             result = await asyncio.to_thread(
-                run_workflow,
-                body.query,
-                body.context,
-                request_id,
-                request.app.state.graph,
-                None,
-                body.test_mode,
-                body.requested_tool,
-                body.tool_arguments,
-                body.approval_token,
+                run_autonomous_workflow,
+                query=body.query,
+                context=body.context,
+                request_id=request_id,
+                llm_client=getattr(state, "llm_client", None),
+                document_store=getattr(state, "rag", None),
+                mcp_client=getattr(state, "mcp_client", None),
+                security_registry=getattr(mcp_hub, "registry", None),
+                policy_decision_point=getattr(hub_pep, "_pdp", None),
+                database=getattr(state, "db", None),
+                approval_token=body.approval_token,
+                requested_tool=body.requested_tool,
+                tool_arguments=body.tool_arguments,
+                web_search_provider=(
+                    getattr(state, "web_search_provider", None)
+                    or getattr(state, "web_search", None)
+                ),
+                sentra_enabled=True,
             )
+
     except Exception as exc:
         code = getattr(exc, "code", "workflow_failure")
-        if code in {"input_rejected", "input_flagged", "invalid_test_mode"}:
-            raise HTTPException(status_code=422, detail={"code": code, "message": "Input was rejected."}) from None
-        raise HTTPException(status_code=502, detail={"code": code, "message": "Workflow could not be completed."}) from None
-    return _build_workflow_response(result, db=getattr(request.app.state, "db", None), query=body.query)
 
+        if code in {
+            "input_rejected",
+            "input_flagged",
+            "invalid_test_mode",
+        }:
+            raise HTTPException(
+                status_code=422,
+                detail={"code": code, "message": "Input was rejected."},
+            ) from None
+
+        raise HTTPException(
+            status_code=502,
+            detail={
+                "code": code,
+                "message": "Workflow could not be completed.",
+            },
+        ) from None
+
+    return _build_autonomous_compat_response(result)
 
 @router.post("/documents/workflow", response_model=WorkflowResponse)
 async def create_document_workflow(
@@ -152,6 +252,14 @@ async def create_document_workflow(
         raise HTTPException(status_code=422, detail={"code": code, "message": "Uploaded document was rejected."}) from None
 
     if ingestion.decision == "DENY" or ingestion.evidence is None:
+        doc_event = ingestion.security_event.to_dict()
+        db = getattr(request.app.state, "db", None)
+        if db is not None:
+            try:
+                db.record_workflow(rid, "document_workflow", "blocked", query, 0, max(1, len(query.split()) * 2))
+                db.record_security_event(doc_event)
+            except Exception:
+                pass
         return WorkflowResponse(
             request_id=rid,
             status="blocked",
@@ -170,47 +278,99 @@ async def create_document_workflow(
             blocked_stage="Retrieval Agent",
             not_executed=["Retrieval Agent", "Analysis Agent", "Action Agent"],
             reason=ingestion.security_event.reason,
-            security_events=[ingestion.security_event.to_dict()],
+            security_events=[doc_event],
         )
-
     class _UploadedDocumentStore:
         def search(self, _q: str):
             return [ingestion.evidence]
 
-    # Build an isolated graph using the screened uploaded evidence while preserving app's LLM client if present.
+    # Use the screened uploaded document as the retrieval source.
+    document_store = _UploadedDocumentStore()
+
     llm_client = getattr(request.app.state, "llm_client", None)
-    doc_graph = build_graph(
-        document_store=_UploadedDocumentStore(),
-        llm_client=llm_client,
+    mcp_hub = getattr(request.app.state, "mcp_hub", None)
+    mcp_client = getattr(request.app.state, "mcp_client", None)
+    security_registry = (
+        getattr(mcp_hub, "registry", None)
+        if mcp_hub is not None else None
     )
+    pdp = (
+        getattr(getattr(mcp_hub, "pep", None), "_pdp", None)
+        if mcp_hub is not None else None
+    )
+    db = getattr(request.app.state, "db", None)
+
+    # Preserve the document-ingestion security event.
+    doc_event = ingestion.security_event.to_dict()
+    if db is not None:
+        try:
+            db.record_security_event(doc_event)
+        except Exception:
+            pass
 
     try:
         async with request.app.state.workflow_lock:
             result = await asyncio.to_thread(
-                run_workflow,
-                query,
-                context,
-                rid,
-                doc_graph,
-                None,
-                None,
+                run_autonomous_workflow,
+                query=query,
+                context=context,
+                request_id=rid,
+                llm_client=llm_client,
+                document_store=document_store,
+                mcp_client=mcp_client,
+                security_registry=security_registry,
+                policy_decision_point=pdp,
+                database=db,
+                web_search_provider=getattr(
+                    request.app.state, "web_search_provider", None
+                ),
             )
+
     except Exception as exc:
         code = getattr(exc, "code", "workflow_failure")
         if code in {"input_rejected", "input_flagged"}:
-            raise HTTPException(status_code=422, detail={"code": code, "message": "Input was rejected."}) from None
-        raise HTTPException(status_code=502, detail={"code": code, "message": "Workflow could not be completed."}) from None
+            raise HTTPException(
+                status_code=422,
+                detail={"code": code, "message": "Input was rejected."},
+            ) from None
 
-    return _build_workflow_response(result, extra_events=[ingestion.security_event])
+        raise HTTPException(
+            status_code=502,
+            detail={
+                "code": code,
+                "message": "Document workflow could not be completed.",
+            },
+        ) from None
+
+    # Preserve the existing public WorkflowResponse contract.
+    response = _build_autonomous_compat_response(result)
+    response.security_events = [
+        doc_event,
+        *(response.security_events or []),
+    ]
+    return response
+
+
 
 
 @router.post("/workflows/autonomous", response_model=AutonomousWorkflowResponse)
 async def create_autonomous_workflow(body: AutonomousWorkflowRequest, request: Request):
     """Run the cyclic autonomous LangGraph workflow with bounded planning, RAG, MCP, and SQLite."""
     _enforce_rate_limit(request)
+    if not body.sentra_enabled:
+        allow_baseline = os.getenv("SENTRA_ALLOW_BASELINE_MODE", "").strip().lower() in {"1", "true", "yes"}
+        if not allow_baseline:
+            raise HTTPException(
+                status_code=403,
+                detail={
+                    "code": "baseline_mode_disabled",
+                    "message": "Disabling SENTRA enforcement is forbidden unless SENTRA_ALLOW_BASELINE_MODE=true.",
+                },
+            )
     rid = body.request_id or str(uuid.uuid4())
     llm_client = getattr(request.app.state, "llm_client", None)
     rag_store = getattr(request.app.state, "rag", None)
+    web_search = getattr(request.app.state, "web_search", None)
     db = getattr(request.app.state, "db", None)
     mcp_hub = getattr(request.app.state, "mcp_hub", None)
     mcp_client = getattr(request.app.state, "mcp_client", None)
@@ -234,6 +394,10 @@ async def create_autonomous_workflow(body: AutonomousWorkflowRequest, request: R
                 body.max_iterations,
                 body.max_tool_calls,
                 body.timeout_seconds,
+                body.sentra_enabled,
+                None,
+                None,
+                web_search,
             )
     except Exception as exc:
         code = getattr(exc, "code", "workflow_failure")
@@ -244,6 +408,7 @@ async def create_autonomous_workflow(body: AutonomousWorkflowRequest, request: R
     return AutonomousWorkflowResponse(
         workflow_id=rid,
         request_id=result["request_id"],
+        sentra_enabled=result.get("sentra_enabled", body.sentra_enabled),
         status=result["status"],
         stop_reason=result.get("stop_reason"),
         iterations=result.get("iterations", 0),

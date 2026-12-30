@@ -1,9 +1,12 @@
 """Lightweight local RAG store with chunking, TF-IDF vector embeddings, and provenance."""
 
 import math
+import json
 import re
+import sqlite3
 from collections import Counter
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Dict, List, Optional, Protocol, Sequence, Tuple
 
 from backend.schemas import RetrievedEvidence
@@ -87,19 +90,69 @@ class LocalRAGStore:
         chunk_size: int = 320,
         overlap: int = 40,
         embedding_provider: Optional[EmbeddingProvider] = None,
+        persist_path: Optional[Path] = None,
     ):
         self._chunk_size = chunk_size
         self._overlap = overlap
         self._embedding_provider = embedding_provider
+        self._persist_path = Path(persist_path) if persist_path is not None else None
         self._chunks: List[RAGChunk] = []
         self._doc_freq: Counter = Counter()
         self._idf: Dict[str, float] = {}
+        if self._persist_path is not None:
+            self._init_persist_db()
+            self._load_persisted()
         if documents:
             for doc in documents:
                 self.ingest(doc)
-        else:
+        elif not self._chunks:
             for doc in default_sentra_documents():
                 self.ingest(doc)
+
+    def _init_persist_db(self) -> None:
+        if self._persist_path is None:
+            return
+        self._persist_path.parent.mkdir(parents=True, exist_ok=True)
+        with sqlite3.connect(str(self._persist_path)) as conn:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS rag_chunks (
+                    chunk_id TEXT PRIMARY KEY,
+                    doc_id TEXT NOT NULL,
+                    text TEXT NOT NULL,
+                    source TEXT NOT NULL,
+                    trust TEXT NOT NULL,
+                    embedding_json TEXT
+                )
+                """
+            )
+            conn.commit()
+
+    def _load_persisted(self) -> None:
+        if self._persist_path is None or not self._persist_path.exists():
+            return
+        with sqlite3.connect(str(self._persist_path)) as conn:
+            rows = conn.execute("SELECT chunk_id, doc_id, text, source, trust, embedding_json FROM rag_chunks").fetchall()
+        for chunk_id, doc_id, text, source, trust, emb_json in rows:
+            counts = Counter(_tokenize(text))
+            emb = tuple(json.loads(emb_json)) if emb_json else None
+            self._chunks.append(RAGChunk(chunk_id, doc_id, text, source, "untrusted", counts, emb))
+            for token in counts:
+                self._doc_freq[token] += 1
+        self._rebuild_idf()
+
+    def _persist_chunk(self, chunk: RAGChunk) -> None:
+        if self._persist_path is None:
+            return
+        with sqlite3.connect(str(self._persist_path)) as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO rag_chunks (chunk_id, doc_id, text, source, trust, embedding_json) VALUES (?, ?, ?, ?, ?, ?)",
+                (
+                    chunk.chunk_id, chunk.doc_id, chunk.text, chunk.source, "untrusted",
+                    json.dumps(list(chunk.embedding)) if chunk.embedding is not None else None,
+                ),
+            )
+            conn.commit()
 
     def _safe_embed(self, text: str) -> Optional[Tuple[float, ...]]:
         if self._embedding_provider is None:
@@ -135,7 +188,9 @@ class LocalRAGStore:
             counts = Counter(_tokenize(piece))
             chunk_id = f"{document.doc_id}-c{index}"
             dense_vec = self._safe_embed(piece)
-            self._chunks.append(RAGChunk(chunk_id, document.doc_id, piece, document.source, trust, counts, dense_vec))
+            chunk = RAGChunk(chunk_id, document.doc_id, piece, document.source, trust, counts, dense_vec)
+            self._chunks.append(chunk)
+            self._persist_chunk(chunk)
             for token in counts:
                 self._doc_freq[token] += 1
         self._rebuild_idf()

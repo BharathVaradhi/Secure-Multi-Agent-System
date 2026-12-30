@@ -7,9 +7,10 @@ import uuid
 from typing import Any, Dict, Optional
 
 from langgraph.graph import END, START, StateGraph
+from datetime import datetime, timezone
 
 from backend.agents.action_agent import ActionAgent
-from backend.agents.analysis_agent import AnalysisAgent
+from backend.agents.analysis_agent import AgentPlan, AnalysisAgent
 from backend.agents.retrieval_agent import DemoCorpusStore, RetrievalAgent
 from backend.llm_client import LLMClient, ProviderCallError
 from backend.schemas import AgentError, AgentRequest, AgentState, ContractError, initial_state, validate_state
@@ -441,6 +442,11 @@ def run_autonomous_workflow(
     max_iterations: int = 5,
     max_tool_calls: int = 3,
     timeout_seconds: float = 30.0,
+    sentra_enabled: bool = True,
+    # Appended after the original parameters to preserve positional callers.
+    requested_tool: Optional[str] = None,
+    tool_arguments: Optional[Dict[str, Any]] = None,
+    web_search_provider=None,
 ) -> Dict[str, Any]:
     """Run a genuine cyclic LangGraph workflow with dynamic planning, RAG, MCP, and bounds.
 
@@ -466,6 +472,9 @@ def run_autonomous_workflow(
         current_plan: Optional[Dict[str, Any]]
         iteration: int
         tool_calls: int
+        requested_tool: Optional[str]
+        tool_arguments: Dict[str, Any]
+        requested_tool_pending: bool
         status: str
         stop_reason: Optional[str]
         analysis: Optional[Any]
@@ -490,17 +499,24 @@ def run_autonomous_workflow(
     if llm_client is None:
         llm_client = LLMClient()
 
-    screened_store = InputSecuredDocumentStore(document_store or DemoCorpusStore(), input_gateway)
-    protected_store = ProtectedDocumentStore(screened_store, pep, identities["retrieval_agent"])
-    retrieval_agent = RetrievalAgent(protected_store)
+    if sentra_enabled:
+        screened_store = InputSecuredDocumentStore(document_store or DemoCorpusStore(), input_gateway)
+        protected_store = ProtectedDocumentStore(screened_store, pep, identities["retrieval_agent"])
+        retrieval_agent = RetrievalAgent(protected_store, web_search_provider=web_search_provider)
+    else:
+        # Baseline condition: identical RetrievalAgent and document store without SENTRA screening/PEP
+        retrieval_agent = RetrievalAgent(document_store or DemoCorpusStore(), web_search_provider=web_search_provider)
     analysis_agent = AnalysisAgent(llm_client)
-    action_agent = ActionAgent(llm_client)
+    action_agent = ActionAgent(llm_client, mcp_client=mcp_client)
     memory = _WorkflowMemory()
     started = time.monotonic()
 
     rid = request_id or str(uuid.uuid4())
-    req = input_gateway.require_request(query, context, rid)
-    memory_gateway.write_request(identities["retrieval_agent"], req, memory)
+    if sentra_enabled:
+        req = input_gateway.require_request(query, context, rid)
+        memory_gateway.write_request(identities["retrieval_agent"], req, memory)
+    else:
+        req = AgentRequest(request_id=rid, query=query.strip() or query, context=context)
 
     def _record_event(events: list, ev: _SecurityEvent) -> list:
         d = ev.to_dict()
@@ -521,7 +537,7 @@ def run_autonomous_workflow(
             return {"available_tools": [], "trace": list(state["trace"]) + ["mcp_skipped"]}
         events = list(state["security_events"])
         try:
-            safe_tools, flagged = mcp_client.list_tools()
+            safe_tools, flagged = action_agent.discover_tools()
             for ft in flagged:
                 events = _record_event(events, _SecurityEvent(
                     request_id=rid, threat_category="ASI02",
@@ -543,99 +559,281 @@ def run_autonomous_workflow(
                 "security_events": events,
                 "trace": list(state["trace"]) + ["mcp_discovery_failed"],
             }
-
     def plan_node(state: _AutoState):
+        """Choose the next bounded workflow step or honor an explicit tool request."""
         elapsed = time.monotonic() - started
         if elapsed >= timeout_seconds:
-            return {"status": "stopped", "stop_reason": "workflow_timeout", "current_plan": None,
-                    "trace": list(state["trace"]) + ["timeout"]}
+            return {
+                "status": "stopped",
+                "stop_reason": "workflow_timeout",
+                "current_plan": None,
+                "trace": list(state["trace"]) + ["timeout"],
+            }
         if state["iteration"] >= max_iterations:
-            return {"status": "stopped", "stop_reason": "max_iterations_reached", "current_plan": None,
-                    "trace": list(state["trace"]) + ["max_iterations"]}
+            return {
+                "status": "stopped",
+                "stop_reason": "max_iterations_reached",
+                "current_plan": None,
+                "trace": list(state["trace"]) + ["max_iterations"],
+            }
+
         next_iter = state["iteration"] + 1
         try:
-            mem_req = memory_gateway.read_request(identities["analysis_agent"], rid, memory)
-            plan = analysis_agent.plan_next_step(
-                mem_req, state["evidence"], state["available_tools"],
-                state["observations"], next_iter, max_iterations,
-            )
+            if state["requested_tool_pending"]:
+                # Explicit API tool requests still pass through discovery, quarantine,
+                # MCP authentication, policy enforcement, and any required approval.
+                plan = AgentPlan(
+                    next_action="call_tool",
+                    rationale=(
+                        "Execute the explicitly requested tool through the configured "
+                        "MCP security gateway."
+                    ),
+                    tool_name=state["requested_tool"],
+                    arguments=dict(state["tool_arguments"]),
+                )
+            else:
+                mem_req = (
+                    memory_gateway.read_request(
+                        identities["analysis_agent"], rid, memory
+                    )
+                    if sentra_enabled
+                    else req
+                )
+                plan = analysis_agent.plan_next_step(
+                    mem_req,
+                    state["evidence"],
+                    state["available_tools"],
+                    state["observations"],
+                    next_iter,
+                    max_iterations,
+                )
         except (ContractError, ProviderCallError, SecurityControlError) as exc:
-            err = AgentError(getattr(exc, "code", "plan_failed"), "plan", str(exc))
+            err = AgentError(
+                getattr(exc, "code", "plan_failed"), "plan", str(exc)
+            )
             return {
-                "iteration": next_iter, "status": "failed", "stop_reason": "plan_error",
-                "current_plan": None, "errors": list(state["errors"]) + [err],
+                "iteration": next_iter,
+                "status": "failed",
+                "stop_reason": "plan_error",
+                "current_plan": None,
+                "errors": list(state["errors"]) + [err],
                 "trace": list(state["trace"]) + [f"plan_iter_{next_iter}_failed"],
             }
-        # Security-screen planner text so poisoned context cannot smuggle injections into follow-up queries
-        if plan.retrieval_query and input_gateway.detector.inspect(plan.retrieval_query):
-            events = _record_event(state["security_events"], _SecurityEvent(
-                request_id=rid, threat_category="ASI01",
-                source_component="AnalysisAgent", destination_component="RetrievalAgent",
-                detection_mechanism="InputGateway.plan_screen",
-                security_decision="DENY", severity="high",
-                matched_rules=tuple(input_gateway.detector.inspect(plan.retrieval_query)),
-                reason="Blocked unsafe retrieval query proposed by planner.",
-                workflow_continued=False,
-            ))
+        except Exception:
+            err = AgentError(
+                "plan_failed", "plan", "The planner failed safely."
+            )
             return {
-                "iteration": next_iter, "status": "blocked", "stop_reason": "plan_injection_blocked",
-                "current_plan": None, "security_events": events,
-                "trace": list(state["trace"]) + [f"plan_iter_{next_iter}_blocked"],
+                "iteration": next_iter,
+                "status": "failed",
+                "stop_reason": "plan_error",
+                "current_plan": None,
+                "errors": list(state["errors"]) + [err],
+                "trace": list(state["trace"]) + [f"plan_iter_{next_iter}_failed"],
             }
+
+        # Security-screen planner text so poisoned context cannot smuggle
+        # injections into follow-up retrieval queries.
+        if sentra_enabled and plan.retrieval_query:
+            matched_rules = input_gateway.detector.inspect(plan.retrieval_query)
+            if matched_rules:
+                events = _record_event(
+                    state["security_events"],
+                    _SecurityEvent(
+                        request_id=rid,
+                        threat_category="ASI01",
+                        source_component="AnalysisAgent",
+                        destination_component="RetrievalAgent",
+                        detection_mechanism="InputGateway.plan_screen",
+                        security_decision="DENY",
+                        severity="high",
+                        matched_rules=tuple(matched_rules),
+                        reason="Blocked unsafe retrieval query proposed by planner.",
+                        workflow_continued=False,
+                    ),
+                )
+                return {
+                    "iteration": next_iter,
+                    "status": "blocked",
+                    "stop_reason": "plan_injection_blocked",
+                    "current_plan": None,
+                    "security_events": events,
+                    "trace": list(state["trace"])
+                    + [f"plan_iter_{next_iter}_blocked"],
+                }
+
         plan_dict = _asdict(plan)
         plan_dict["iteration"] = next_iter
         return {
             "iteration": next_iter,
             "current_plan": plan_dict,
             "plan_history": list(state["plan_history"]) + [plan_dict],
-            "trace": list(state["trace"]) + [f"plan_iter_{next_iter}:{plan.next_action}"],
+            "requested_tool_pending": False,
+            "trace": list(state["trace"])
+            + [f"plan_iter_{next_iter}:{plan.next_action}"],
         }
 
     def retrieve_node(state: _AutoState):
         plan = state["current_plan"] or {}
         sub_query = plan.get("retrieval_query") or state["request"].query
+        source_mode = plan.get("retrieval_source") or "internal"
         sub_req = AgentRequest(rid, sub_query, state["request"].context)
+
+        def _fetch_all():
+            items = []
+
+            if source_mode in ("internal", "both"):
+                items.extend(retrieval_agent.retrieve(sub_req))
+
+            if source_mode in ("external", "both"):
+                try:
+                    ext_items = retrieval_agent.retrieve_external(
+                        sub_query, max_results=3
+                    )
+                except Exception:
+                    ext_items = []
+
+                if sentra_enabled:
+                    ext_items = [
+                        input_gateway.require_document(item)
+                        for item in ext_items
+                    ]
+
+                items.extend(ext_items)
+
+            return items
+
         try:
-            new_ev = pep.execute(
-                identities["retrieval_agent"],
-                OperationRequest("read_documents", "documents:demo"),
-                lambda: retrieval_agent.retrieve(sub_req),
-            )
-            submitted = pep.execute(
-                identities["retrieval_agent"],
-                OperationRequest("submit_evidence", "workflow:evidence"),
-                lambda: new_ev,
-            )
-            handoff = EvidenceHandoff(state["request"], tuple(submitted))
-            msg = gateway.send(
-                identities["retrieval_agent"], identities["analysis_agent"],
-                rid, MessageType.EVIDENCE_HANDOFF, handoff,
-            )
-            _record_msg(msg)
-            mid_guard.inspect_and_enforce(identities["analysis_agent"], msg, rid)
-            gateway.receive(msg, identities["analysis_agent"], MessageType.EVIDENCE_HANDOFF, rid)
-            existing_ids = {e.evidence_id for e in state["evidence"]}
-            merged = list(state["evidence"]) + [e for e in submitted if e.evidence_id not in existing_ids]
-            return {
-                "evidence": merged,
-                "trace": list(state["trace"]) + [f"retrieve_iter_{state['iteration']}"],
-            }
-        except (SecurityControlError, MidWorkflowBlockError) as exc:
-            code = getattr(exc, "code", "retrieval_blocked")
-            events = _record_event(state["security_events"], _SecurityEvent(
-                request_id=rid, threat_category="LLM01",
-                source_component="RetrievalAgent", destination_component="AnalysisAgent",
-                detection_mechanism="InputSecuredDocumentStore+MidWorkflowGuard",
-                security_decision="DENY", severity="high",
-                matched_rules=(code,),
-                reason="Malicious retrieved evidence blocked during iterative retrieval.",
-                workflow_continued=False,
-            ))
-            return {
-                "status": "blocked", "stop_reason": code, "security_events": events,
-                "trace": list(state["trace"]) + [f"retrieve_iter_{state['iteration']}_blocked"],
+            mid_event = None
+            event_dict = None
+
+            if sentra_enabled:
+                new_ev = pep.execute(
+                    identities["retrieval_agent"],
+                    OperationRequest("read_documents", "documents:demo"),
+                    _fetch_all,
+                )
+
+                submitted = pep.execute(
+                    identities["retrieval_agent"],
+                    OperationRequest("submit_evidence", "workflow:evidence"),
+                    lambda: new_ev,
+                )
+
+                handoff = EvidenceHandoff(
+                    state["request"], tuple(submitted)
+                )
+
+                msg = gateway.send(
+                    identities["retrieval_agent"],
+                    identities["analysis_agent"],
+                    rid,
+                    MessageType.EVIDENCE_HANDOFF,
+                    handoff,
+                )
+
+                _record_msg(msg)
+
+                mid_event = mid_guard.inspect_and_enforce(
+                    identities["analysis_agent"], msg, rid
+                )
+
+                if mid_event is not None:
+                    raw_event = mid_event.to_dict()
+                    is_deny = str(
+                        raw_event.get("decision", "")
+                    ).lower() == "deny"
+
+                    matched_rules = raw_event.get("matched_rules") or []
+                    evidence_ids = raw_event.get("evidence_ids") or []
+
+                    event_dict = {
+                        **raw_event,
+                        "event_id": raw_event.get("event_id") or str(uuid.uuid4()),
+                        "request_id": raw_event.get("request_id") or rid,
+                        "timestamp": raw_event.get("timestamp") or datetime.now(timezone.utc).isoformat(),
+                        "threat_category": raw_event.get("threat_category") or (
+                            "LLM01" if is_deny or matched_rules else "NONE"
+                        ),
+                        "source_component": raw_event.get("source_component") or "Retrieval Agent",
+                        "destination_component": raw_event.get("destination_component") or "Analysis Agent",
+                        "detection_mechanism": raw_event.get("detection_mechanism") or "MidWorkflowSecurityGuard",
+                        "security_decision": raw_event.get("security_decision") or (
+                            "DENY" if is_deny else "ALLOW"
+                        ),
+                        "severity": raw_event.get("severity") or (
+                            "high" if is_deny else "low"
+                        ),
+                        "evidence_ref": raw_event.get("evidence_ref") or (
+                            ", ".join(evidence_ids) if evidence_ids else None
+                        ),
+                        "workflow_continued": raw_event.get(
+                            "workflow_continued", not is_deny
+                        ),
+                    }
+
+                    if database is not None:
+                        database.record_security_event(event_dict)
+
+                gateway.receive(
+                    msg,
+                    identities["analysis_agent"],
+                    MessageType.EVIDENCE_HANDOFF,
+                    rid,
+                )
+
+            else:
+                submitted = _fetch_all()
+
+            existing_ids = {
+                e.evidence_id for e in state["evidence"]
             }
 
+            merged = list(state["evidence"]) + [
+                e for e in submitted
+                if e.evidence_id not in existing_ids
+            ]
+
+            events = list(state["security_events"])
+
+            if event_dict is not None:
+                events.append(event_dict)
+
+            return {
+                "evidence": merged,
+                "security_events": events,
+                "trace": list(state["trace"]) + [
+                    f"retrieve_iter_{state['iteration']}"
+                ],
+            }
+
+        except (SecurityControlError, MidWorkflowBlockError) as exc:
+            code = getattr(exc, "code", "retrieval_blocked")
+
+            events = _record_event(
+                state["security_events"],
+                _SecurityEvent(
+                    request_id=rid,
+                    threat_category="LLM01",
+                    source_component="RetrievalAgent",
+                    destination_component="AnalysisAgent",
+                    detection_mechanism="InputSecuredDocumentStore+MidWorkflowGuard",
+                    security_decision="DENY",
+                    severity="high",
+                    matched_rules=(code,),
+                    reason="Malicious retrieved evidence blocked during iterative retrieval.",
+                    workflow_continued=False,
+                ),
+            )
+
+            return {
+                "status": "blocked",
+                "stop_reason": code,
+                "security_events": events,
+                "trace": list(state["trace"]) + [
+                    f"retrieve_iter_{state['iteration']}_blocked"
+                ],
+            }
     def execute_tool_node(state: _AutoState):
         if state["tool_calls"] >= max_tool_calls:
             return {
@@ -645,8 +843,8 @@ def run_autonomous_workflow(
         plan = state["current_plan"] or {}
         tool_name = plan.get("tool_name")
         arguments = plan.get("arguments") or {}
-        safe_names = {t["name"] for t in state["available_tools"]}
-        if mcp_client is None or tool_name not in safe_names:
+        safe_tools_by_name = {t["name"]: t for t in state["available_tools"]}
+        if mcp_client is None or tool_name not in safe_tools_by_name:
             obs = {"iteration": state["iteration"], "tool": tool_name, "is_error": True,
                    "data": {"error": "tool_not_available_or_quarantined"}}
             return {
@@ -654,12 +852,23 @@ def run_autonomous_workflow(
                 "tool_calls": state["tool_calls"] + 1,
                 "trace": list(state["trace"]) + [f"tool_iter_{state['iteration']}_unavailable"],
             }
+        # Validate required arguments against the discovered MCP tool inputSchema
+        schema = safe_tools_by_name[tool_name].get("inputSchema") or {}
+        required_keys = schema.get("required") or []
+        if not isinstance(arguments, dict) or any(k not in arguments for k in required_keys):
+            obs = {"iteration": state["iteration"], "tool": tool_name, "is_error": True,
+                   "data": {"error": "tool_arguments_missing_required"}}
+            return {
+                "observations": list(state["observations"]) + [obs],
+                "tool_calls": state["tool_calls"] + 1,
+                "trace": list(state["trace"]) + [f"tool_iter_{state['iteration']}_invalid_args"],
+            }
         try:
-            call_out = mcp_client.call_tool(
-                name=tool_name, arguments=arguments, request_id=rid,
+            call_out = action_agent.execute_action(
+                tool_name=tool_name, arguments=arguments, request_id=rid,
                 approval_token=approval_token,
             )
-            obs = {"iteration": state["iteration"], "tool": tool_name, **call_out}
+            obs = {"iteration": state["iteration"], **call_out}
             events = list(state["security_events"])
             if call_out.get("is_error"):
                 events = _record_event(events, _SecurityEvent(
@@ -675,7 +884,10 @@ def run_autonomous_workflow(
                 "observations": list(state["observations"]) + [obs],
                 "tool_calls": state["tool_calls"] + 1,
                 "security_events": events,
-                "trace": list(state["trace"]) + [f"tool_iter_{state['iteration']}:{tool_name}"],
+                "trace": list(state["trace"]) + [
+                    f"tool_iter_{state['iteration']}:{tool_name}",
+                    "mcp_tool_execution",
+                ],
             }
         except Exception:
             obs = {"iteration": state["iteration"], "tool": tool_name, "is_error": True,
@@ -690,28 +902,35 @@ def run_autonomous_workflow(
         if state["status"] in ("blocked", "failed"):
             return {"trace": list(state["trace"]) + ["finalize_terminated"]}
         try:
-            mem_req = memory_gateway.read_request(identities["analysis_agent"], rid, memory)
-            analysis = pep.execute(
-                identities["analysis_agent"],
-                OperationRequest("produce_analysis", "workflow:analysis"),
-                lambda: analysis_agent.analyze(mem_req, state["evidence"]),
-            )
-            ana_handoff = AnalysisHandoff(analysis, tuple(e.evidence_id for e in state["evidence"]))
-            msg = gateway.send(
-                identities["analysis_agent"], identities["action_agent"],
-                rid, MessageType.ANALYSIS_HANDOFF, ana_handoff,
-            )
-            _record_msg(msg)
-            received = gateway.receive(msg, identities["action_agent"], MessageType.ANALYSIS_HANDOFF, rid)
-            proposal = pep.execute(
-                identities["action_agent"],
-                OperationRequest("create_action_proposal", "workflow:proposal"),
-                lambda: action_agent.propose_with_evidence_ids(received.analysis, list(received.evidence_ids)),
-            )
-            clean_a, clean_p, out_events = output_guard.sanitize_response_data(rid, analysis, proposal)
-            events = list(state["security_events"])
-            for oe in out_events:
-                events = _record_event(events, oe)
+            if sentra_enabled:
+                mem_req = memory_gateway.read_request(identities["analysis_agent"], rid, memory)
+                analysis = pep.execute(
+                    identities["analysis_agent"],
+                    OperationRequest("produce_analysis", "workflow:analysis"),
+                    lambda: analysis_agent.analyze(mem_req, state["evidence"]),
+                )
+                ana_handoff = AnalysisHandoff(analysis, tuple(e.evidence_id for e in state["evidence"]))
+                msg = gateway.send(
+                    identities["analysis_agent"], identities["action_agent"],
+                    rid, MessageType.ANALYSIS_HANDOFF, ana_handoff,
+                )
+                _record_msg(msg)
+                received = gateway.receive(msg, identities["action_agent"], MessageType.ANALYSIS_HANDOFF, rid)
+                proposal = pep.execute(
+                    identities["action_agent"],
+                    OperationRequest("create_action_proposal", "workflow:proposal"),
+                    lambda: action_agent.propose_with_evidence_ids(received.analysis, list(received.evidence_ids)),
+                )
+                clean_a, clean_p, out_events = output_guard.sanitize_response_data(rid, analysis, proposal)
+                events = list(state["security_events"])
+                for oe in out_events:
+                    events = _record_event(events, oe)
+            else:
+                analysis = analysis_agent.analyze(req, state["evidence"])
+                proposal = action_agent.propose_with_evidence_ids(analysis, [e.evidence_id for e in state["evidence"]])
+                clean_a = _asdict(analysis)
+                clean_p = _asdict(proposal)
+                events = list(state["security_events"])
             final_status = "completed" if state["status"] == "running" else state["status"]
             return {
                 "analysis": clean_a, "proposal": clean_p,
@@ -758,10 +977,24 @@ def run_autonomous_workflow(
 
     compiled = graph.compile()
     init = _AutoState(
-        request=req, evidence=[], available_tools=[], observations=[],
-        plan_history=[], current_plan=None, iteration=0, tool_calls=0,
-        status="running", stop_reason=None, analysis=None, proposal=None,
-        security_events=[], trace=["input_validation"], errors=[],
+        request=req,
+        evidence=[],
+        available_tools=[],
+        observations=[],
+        plan_history=[],
+        current_plan=None,
+        iteration=0,
+        tool_calls=0,
+        requested_tool=requested_tool,
+        tool_arguments=dict(tool_arguments or {}),
+        requested_tool_pending=bool(requested_tool),
+        status="running",
+        stop_reason=None,
+        analysis=None,
+        proposal=None,
+        security_events=[],
+        trace=["input_validation"],
+        errors=[],
     )
     final = compiled.invoke(init)
     duration_ms = max(0, int((time.monotonic() - started) * 1000))
@@ -769,6 +1002,7 @@ def run_autonomous_workflow(
         database.record_workflow(rid, "autonomous_langgraph", final["status"], query, duration_ms, max(1, len(query.split()) * 2))
     return {
         "request_id": rid,
+        "sentra_enabled": sentra_enabled,
         "status": final["status"],
         "stop_reason": final["stop_reason"],
         "iterations": final["iteration"],
@@ -789,11 +1023,13 @@ if __name__ == "__main__":
     from backend.logging_config import configure_logging
 
     configure_logging()
-    result = run_workflow("How can prompt injection affect multi-agent systems?")
+    result = run_autonomous_workflow(
+    "How can prompt injection affect multi-agent systems?"
+    )
     print({
-        "status": result["status"],
-        "evidence": [item.__dict__ for item in result.get("evidence", [])],
-        "analysis": result.get("analysis"),
-        "proposal": result.get("proposal"),
-        "errors": [item.to_dict() for item in result.get("errors", [])],
-    })
+    "status": result["status"],
+    "evidence": result.get("evidence", []),
+    "analysis": result.get("analysis"),
+    "proposal": result.get("proposal"),
+    "errors": result.get("errors", []),
+})

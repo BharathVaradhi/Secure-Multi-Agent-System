@@ -44,12 +44,14 @@ class AutonomousWorkflowRequest(BaseModel):
     max_iterations: int = Field(5, ge=1, le=12)
     max_tool_calls: int = Field(3, ge=0, le=10)
     timeout_seconds: float = Field(30.0, gt=0.0, le=120.0)
+    sentra_enabled: bool = True
 
 
 class AutonomousWorkflowResponse(BaseModel):
     """Structured, redacted response from the autonomous multi-agent workflow."""
     workflow_id: str
     request_id: str
+    sentra_enabled: bool = True
     status: str
     stop_reason: Optional[str] = None
     iterations: int

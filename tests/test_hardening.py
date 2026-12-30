@@ -37,16 +37,44 @@ class _FailingEmbedder:
 
 
 class _E2EMockLLM:
+    def __init__(self):
+        self.planning_calls = 0
+
     def generate_json(self, prompt, schema):
+        if "planning coordinator" in prompt:
+            self.planning_calls += 1
+
+            plans = [
+                {
+                    "next_action": "retrieve",
+                    "rationale": "Retrieve hotel evidence before recommending a stay.",
+                    "retrieval_query": "hotel stay Bengaluru",
+                },
+
+                {
+                    "next_action": "finish",
+                    "rationale": "Evidence and hotel search results are sufficient.",
+                },
+            ]
+
+            index = min(self.planning_calls - 1, len(plans) - 1)
+            return json.dumps(plans[index])
+
         ev_id = "lodging-1-c1" if "lodging-1-c1" in prompt else "travel-policy-c1"
+
         return json.dumps({
             "summary": "Grounded answer from dense RAG retrieval.",
-            "findings": [{"finding": "Matched policy evidence.", "evidence_ids": [ev_id], "confidence": "high"}],
+            "findings": [{
+                "finding": "Matched policy evidence.",
+                "evidence_ids": [ev_id],
+                "confidence": "high",
+            }],
             "limitations": ["Deterministic mock LLM."],
         })
 
     def generate(self, prompt):
         ev_id = "lodging-1-c1" if "lodging-1-c1" in prompt else "travel-policy-c1"
+
         return json.dumps({
             "proposal_type": "investigate",
             "rationale": "Proceed with authorized simulated lookup.",
@@ -147,7 +175,7 @@ class HardeningTests(unittest.TestCase):
             })
             self.assertEqual(resp.status_code, 200, resp.text)
             body = resp.json()
-            self.assertEqual(body["status"], "completed")
+            self.assertEqual(body["status"], "completed", body)
             self.assertEqual(body["evidence"][0]["evidence_id"], "lodging-1-c1")
             self.assertEqual(len(body["tool_results"]), 1)
             self.assertFalse(body["tool_results"][0]["is_error"])

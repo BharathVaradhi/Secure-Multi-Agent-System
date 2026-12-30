@@ -26,6 +26,7 @@ import { AnalysisPanel } from '@/components/workflow/AnalysisPanel';
 import { ProposalPanel } from '@/components/workflow/ProposalPanel';
 import { SecurityDecisionPanel } from '@/components/workflow/SecurityDecisionPanel';
 import { WorkflowErrorsPanel } from '@/components/workflow/ErrorPanel';
+import { AutonomousWorkflowPanel } from '@/components/workflow/AutonomousWorkflowPanel';
 import { ApiError, DISPLAY_API_TARGET, runDocumentWorkflow, runWorkflow, type WorkflowCallResult } from '@/services/api';
 import { useWorkflowHistory } from '@/hooks/useWorkflowHistory';
 import type { WorkflowTestMode } from '@/types/api';
@@ -76,6 +77,7 @@ export function WorkflowPage() {
   const [lastResult, setLastResult] = useState<WorkflowCallResult | null>(null);
   const [lastError, setLastError] = useState<ApiError | null>(null);
   const [showRawJson, setShowRawJson] = useState(false);
+  const [workflowMode, setWorkflowMode] = useState<'standard' | 'autonomous'>('standard');
   const [midWorkflowTestEnabled, setMidWorkflowTestEnabled] = useState(false);
   const [attachedFile, setAttachedFile] = useState<File | null>(null);
   const { history, addEntry, clearHistory } = useWorkflowHistory();
@@ -305,14 +307,39 @@ export function WorkflowPage() {
       <PageHeader
         eyebrow="Live FastAPI Integration"
         title="Workflow Execution Console"
-        description={`Submit a task directly to POST ${DISPLAY_API_TARGET}/api/v1/workflows via the frontend proxy. Results come strictly from the backend response contract.`}
+        description={`Execute standard, document-upload, or autonomous cyclic LangGraph workflows against ${DISPLAY_API_TARGET}. All results come strictly from live backend responses.`}
         actions={
-          <Badge variant="info" className="font-mono">
-            Proposal-Only Runtime
-          </Badge>
+          <div className="inline-flex rounded-md border border-border-default bg-bg-surface p-0.5 text-xs">
+            <button
+              type="button"
+              onClick={() => setWorkflowMode('standard')}
+              className={`rounded px-3 py-1.5 font-medium transition-colors cursor-pointer ${
+                workflowMode === 'standard'
+                  ? 'bg-accent text-white'
+                  : 'text-text-secondary hover:text-text-primary'
+              }`}
+            >
+              Standard / Document
+            </button>
+            <button
+              type="button"
+              onClick={() => setWorkflowMode('autonomous')}
+              className={`rounded px-3 py-1.5 font-medium transition-colors cursor-pointer ${
+                workflowMode === 'autonomous'
+                  ? 'bg-accent text-white'
+                  : 'text-text-secondary hover:text-text-primary'
+              }`}
+            >
+              Autonomous (Cyclic)
+            </button>
+          </div>
         }
       />
 
+      {workflowMode === 'autonomous' ? (
+        <AutonomousWorkflowPanel />
+      ) : (
+      <>
       {/* Input Form */}
       <Card>
         <CardHeader>
@@ -572,6 +599,24 @@ export function WorkflowPage() {
 
           <SecurityDecisionPanel response={response} />
 
+          {response.trace && response.trace.length > 0 && (
+            <div className="flex flex-wrap items-center gap-1.5 rounded-md border border-border-default bg-bg-surface px-4 py-2.5">
+              <span className="mr-1 font-mono text-[10px] uppercase tracking-wider text-text-muted">
+                Execution Trace:
+              </span>
+              {response.trace.map((step, idx) => (
+                <span key={`${step}-${idx}`} className="inline-flex items-center gap-1.5">
+                  <code className="rounded border border-border-subtle bg-bg-base px-2 py-0.5 font-mono text-[10px] text-text-primary">
+                    {step}
+                  </code>
+                  {idx < response.trace!.length - 1 && (
+                    <span className="text-[10px] text-text-muted">→</span>
+                  )}
+                </span>
+              ))}
+            </div>
+          )}
+
           <Tabs defaultValue="all">
             <TabsList>
               <TabsTrigger value="all">All Stages</TabsTrigger>
@@ -683,6 +728,8 @@ export function WorkflowPage() {
           )}
         </CardContent>
       </Card>
+      </>
+      )}
     </PageShell>
   );
 }

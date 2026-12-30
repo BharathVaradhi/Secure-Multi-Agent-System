@@ -10,14 +10,14 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
-import { BarChart3, Database, FileCheck2, FlaskConical, Info } from 'lucide-react';
-import { EmptyState, PageHeader, PageShell } from '@/components/layout/PagePrimitives';
+import { BarChart3, Database, FileCheck2, Info } from 'lucide-react';
+import { PageHeader, PageShell } from '@/components/layout/PagePrimitives';
 import { Badge } from '@/components/ui/badge';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
+import { LiveEvaluationSection } from '@/components/evaluation/LiveEvaluationSection';
 import {
   DATASET_INVENTORY,
   DATASET_TOTALS,
-  PENDING_METRICS,
   STAGE46_GROUP_SUMMARY,
   STAGE46_METADATA,
   STAGE46_SCENARIOS,
@@ -44,53 +44,16 @@ export function EvaluationPage() {
       <PageHeader
         eyebrow="Research Evaluation & Verification"
         title="Evaluation Dashboard"
-        description="Separates pending empirical ML/benchmark metrics from verified Stage 4.6 offline attack-simulation artifacts and the frozen Stage 3.7 evaluation dataset inventory."
+        description="Live SQLite-backed attack simulations & 4-mode experiments, separated clearly from historical Stage 4.6 offline artifacts and the frozen Stage 3.7 dataset inventory."
         actions={
-          <Badge variant="warning" className="font-mono">
-            Benchmark Metrics Pending
+          <Badge variant="info" className="font-mono">
+            Live API + Historical Archive
           </Badge>
         }
       />
 
-      {/* Pending ML / Benchmark Metrics */}
-      <section className="space-y-4">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div>
-            <h2 className="text-base font-semibold tracking-tight text-text-primary">
-              Quantitative Evaluation Metrics
-            </h2>
-            <p className="mt-0.5 text-xs text-text-secondary">
-              No synthetic values are shown. Execute an evaluation harness and write artifacts to populate these cards.
-            </p>
-          </div>
-          <Badge variant="neutral">Awaiting Experiment Data</Badge>
-        </div>
-
-        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
-          {PENDING_METRICS.map((metric) => (
-            <Card key={metric.id} className="bg-bg-surface/70 border-dashed">
-              <CardContent className="p-4 space-y-1.5">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="font-mono text-[11px] uppercase tracking-wider text-text-muted">
-                    {metric.label}
-                  </span>
-                  <span className="font-mono text-[10px] text-text-muted">PENDING</span>
-                </div>
-                <p className="font-mono text-2xl font-medium text-text-muted">—</p>
-                <p className="text-[11px] leading-relaxed text-text-secondary">
-                  {metric.description}
-                </p>
-              </CardContent>
-            </Card>
-          ))}
-        </div>
-
-        <EmptyState
-          icon={<FlaskConical className="h-5 w-5" />}
-          title="Baseline vs. Secured Comparison Pending"
-          description="backend/evaluation/ contains no completed benchmark outputs yet. Once labeled evaluation runs finish against baseline and secured configurations, comparative precision, recall, F1, FPR, latency, and overhead charts will render here."
-        />
-      </section>
+      {/* Live Backend Evaluation & Attack Simulation */}
+      <LiveEvaluationSection />
 
       {/* Verified Stage 4.6 Simulation Charts */}
       <section className="space-y-4">

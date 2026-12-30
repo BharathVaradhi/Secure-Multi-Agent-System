@@ -1,6 +1,11 @@
 # Direct runtime dependencies only. Python 3.10 is supported.
+fastapi
 google-genai
+httpx
 langgraph
+mcp>=1.30.0,<2.0
 pypdf
 python-dotenv
 python-multipart
+PyYAML
+uvicorn

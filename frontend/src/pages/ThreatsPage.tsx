@@ -1,9 +1,8 @@
 import { useMemo, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { AnimatePresence, motion } from 'framer-motion';
-import { AlertTriangle, CheckCircle2, FileCode2, Info, Search, ShieldAlert, X } from 'lucide-react';
+import { AlertTriangle, CheckCircle2, FileCode2, Info, Search, X } from 'lucide-react';
 import { PageHeader, PageShell } from '@/components/layout/PagePrimitives';
-import { Badge } from '@/components/ui/badge';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
 import {
@@ -11,6 +10,7 @@ import {
   ProtectionBadge,
   SeverityBadge,
 } from '@/components/security/ThreatBadges';
+import { LiveMonitoringSection } from '@/components/security/LiveMonitoringSection';
 import { THREAT_CATEGORIES, THREAT_STATUS_META } from '@/data/threats';
 import type { ProtectionStatus, ThreatSeverity } from '@/types/security';
 import { cn } from '@/lib/utils';
@@ -310,36 +310,8 @@ export function ThreatsPage() {
         </AnimatePresence>
       </div>
 
-      {/* Live Security Event History (Honest Empty State) */}
-      <Card>
-        <CardHeader className="flex-row items-center justify-between space-y-0">
-          <div>
-            <CardTitle className="flex items-center gap-2">
-              <ShieldAlert className="h-4 w-4 text-text-secondary" />
-              Security Event History
-            </CardTitle>
-            <CardDescription>
-              Runtime alert feed from backend structured logging.
-            </CardDescription>
-          </div>
-          <Badge variant="neutral">No API Feed</Badge>
-        </CardHeader>
-        <CardContent>
-          <div className="rounded-md border border-dashed border-border-default bg-bg-base/50 px-6 py-8 text-center">
-            <p className="text-xs font-medium text-text-secondary">
-              No live security event stream is exposed by the FastAPI backend.
-            </p>
-            <p className="mt-1.5 mx-auto max-w-xl text-[11px] leading-relaxed text-text-muted">
-              The backend currently emits safe structured log records (e.g.,{' '}
-              <code className="font-mono text-text-secondary">input_security_decision</code>,{' '}
-              <code className="font-mono text-text-secondary">agent_message_rejected</code>,{' '}
-              <code className="font-mono text-text-secondary">agent_stage_failed</code>) to process
-              logs only. No database or event-history endpoint is configured, so no synthetic events
-              are rendered here.
-            </p>
-          </div>
-        </CardContent>
-      </Card>
+      {/* Live Backend Security Events, MCP & Controlled Environment */}
+      <LiveMonitoringSection />
     </PageShell>
   );
 }

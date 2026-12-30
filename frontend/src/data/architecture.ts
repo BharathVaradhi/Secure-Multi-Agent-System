@@ -34,12 +34,13 @@ export const ARCHITECTURE_COMPONENTS: Record<string, ArchitectureComponentMeta> 
     layer: 'pipeline',
     modulePath: 'backend/main.py, backend/api/routes/workflows.py',
     description:
-      'Hosts POST /api/v1/workflows and GET /health. Serializes graph execution via asyncio.Lock (workflow_lock) and maps security rejections to HTTP 422 and provider/graph errors to HTTP 502.',
+      'Hosts /health, /api/v1/workflows, /api/v1/documents/workflow, /api/v1/workflows/autonomous, /mcp (JSON-RPC 2.0 Streamable HTTP), and platform telemetry/evaluation routes. Applies rate limiting and optional admin API-key authentication.',
     controls: [
+      'Sliding-window RequestRateLimiter (60 req / 60s default) and asyncio.Lock serialization.',
+      'require_admin_auth enforces SENTRA_ADMIN_API_KEY (or loopback-only in local dev).',
       'Never exposes stack traces, exception strings, or API keys.',
-      'Removes internal workflow_memory before building WorkflowResponse.',
     ],
-    limitations: ['No built-in CORS middleware or HTTP rate limiting yet.'],
+    limitations: ['No built-in CORS middleware enabled by default (use Vite proxy in dev).'],
     statusNote: 'Active runtime',
   },
   'input-gateway': {
@@ -52,26 +53,25 @@ export const ARCHITECTURE_COMPONENTS: Record<string, ArchitectureComponentMeta> 
       'Runs both before graph invocation and as the first LangGraph node (input_validation). Normalizes Unicode (NFKC) and newlines, rejects control chars, checks UTF-8 byte caps, and applies deterministic injection screening.',
     controls: [
       'Limits: query 32 KiB, context 32 KiB, combined 64 KiB, doc 64 KiB, batch 128 KiB.',
-      '4 regex rules: override_instructions, reveal_secrets, role_override, bypass_controls.',
-      'Fails closed on detector errors (input_screening_failed).',
+      '7 regex rules in RuleBasedInjectionDetector; fails closed on detector errors.',
     ],
-    limitations: ['No general semantic prompt-injection classifier yet.'],
-    statusNote: 'Active (partial coverage)',
+    limitations: ['Rule-based only; does not collapse repeated internal spaces or detect semantic injections.'],
+    statusNote: 'Active (rule-based)',
   },
   retrieval: {
     id: 'retrieval',
     label: 'Retrieval Agent',
     shortRole: 'Stage 1 · evidence fetch',
     layer: 'pipeline',
-    modulePath: 'backend/agents/retrieval_agent.py',
+    modulePath: 'backend/agents/retrieval_agent.py, backend/environment/rag.py',
     description:
-      'Writes normalized user_request to transient WorkflowMemory, reads matching documents from the screened demo corpus, and hands off RetrievedEvidence items labeled trust="untrusted" to Analysis Agent.',
+      'Writes normalized user_request to transient WorkflowMemory, retrieves ranked chunks from LocalRAGStore (TF-IDF lexical default with pluggable EmbeddingProvider fallback), and tags evidence trust="untrusted".',
     controls: [
       'Wrapped by InputSecuredDocumentStore and ProtectedDocumentStore.',
       'PEP-gated read_documents, submit_evidence, and write_workflow_memory operations.',
     ],
-    limitations: ['Uses a 4-document in-memory DemoCorpusStore (not a production vector DB).'],
-    statusNote: 'Active (demo corpus)',
+    limitations: ['No neural embedding model installed by default; falls back to TF-IDF cosine retrieval.'],
+    statusNote: 'Active (LocalRAGStore)',
   },
   analysis: {
     id: 'analysis',
@@ -167,13 +167,13 @@ export const ARCHITECTURE_COMPONENTS: Record<string, ArchitectureComponentMeta> 
       'Validates and PEP-authorizes EvidenceHandoff (Retrieval → Analysis) and AnalysisHandoff (Analysis → Action). Checks route, request_id, schema, duplicate evidence IDs, and 128 KiB byte limit.',
     controls: [
       'Enforces send_inter_agent_message and receive_inter_agent_message permissions.',
+      'In-process HMAC-SHA256 integrity digests and bounded nonce replay protection.',
       'Caps evidence list at 20 items and message envelope at 128 KiB.',
     ],
     limitations: [
-      'No cryptographic signatures / message MAC yet.',
-      'No replay nonce / duplicate delivery prevention yet.',
+      'Ephemeral in-process HMAC key; not distributed PKI/mTLS across separate hosts.',
     ],
-    statusNote: 'Active (gaps documented)',
+    statusNote: 'Active (HMAC + replay)',
   },
   memory: {
     id: 'memory',
@@ -207,15 +207,16 @@ export const ARCHITECTURE_COMPONENTS: Record<string, ArchitectureComponentMeta> 
     id: 'tool-gateway',
     label: 'Tool Gateway',
     shortRole: 'Standalone · no live tools',
-    layer: 'standalone',
-    modulePath: 'backend/security/tool_gateway.py',
+    layer: 'control',
+    modulePath: 'backend/security/tool_gateway.py, backend/environment/mcp_hub.py, backend/environment/mcp_protocol.py',
     description:
-      'Implemented allowlist gateway with strict argument type/size checks (16 KiB), per-request budgets, and PEP/PDP gating. Tested offline with fake handlers only; not wired to the active LangGraph pipeline.',
+      'Enforces allowlisted tool invocation, argument/result validation, injection & secret screening, and HumanApprovalGate for high-risk actions. Exposed over local MCP JSON-RPC 2.0 Streamable HTTP (/mcp) with bearer token authentication.',
     controls: [
-      'TOOL_EXECUTOR role has zero default execution permissions.',
-      'Rejects unregistered tools, invalid argument shapes, and budget exhaustion.',
+      'TOOL_EXECUTOR and ACTION roles have zero default execute_tool permissions.',
+      'Pre-token RBAC checks prevent unauthorized callers from burning valid approval tokens.',
+      'Single-use, scoped (request_id, agent_id, tool_name), expiring HumanApprovalGate tokens.',
     ],
-    limitations: ['No real tools registered; no OS sandbox or hard runtime timeout.'],
-    statusNote: 'Implemented (unwired)',
+    limitations: ['Simulated local services only; official mcp Python SDK interop not tested offline.'],
+    statusNote: 'Active (MCP + Approval)',
   },
 };
